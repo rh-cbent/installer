@@ -193,11 +193,12 @@ func (r *rockRidgeExtension) Relocate(dirs map[string]*finalizeFileInfo) ([]*fin
 			// we have a depth greater than 8, so move it
 			e.trueParent = e.parent
 			e.parent = relocationDir
+			relocationDir.children = append(relocationDir.children, e)
 			// create the file that represents it
 			children := make([]*finalizeFileInfo, 0)
 			for _, c := range e.trueParent.children {
 				if c != e {
-					children = append(children, e)
+					children = append(children, c)
 					continue
 				}
 				// copy over but replace a few key items
@@ -209,6 +210,7 @@ func (r *rockRidgeExtension) Relocate(dirs map[string]*finalizeFileInfo) ([]*fin
 				replacer.size = int64(len(content))
 				replacer.content = content
 				replacer.trueChild = e
+				replacer.trueParent = nil // placeholder must not have RE/PL, only CL
 				children = append(children, replacer)
 			}
 			e.trueParent.children = children
@@ -265,14 +267,13 @@ func getRockRidgeExtension(id string) *rockRidgeExtension {
 
 // rockRidgePosixAttributes
 type rockRidgePosixAttributes struct {
-	mode         os.FileMode
-	saveSwapText bool
-	length       int
+	mode   os.FileMode
+	length int
 
 	linkCount uint32
 	uid       uint32
 	gid       uint32
-	serial    uint64
+	serial    uint32
 }
 
 func (d rockRidgePosixAttributes) Equal(o directoryEntrySystemUseExtension) bool {
@@ -296,11 +297,15 @@ func (d rockRidgePosixAttributes) Data() []byte {
 	m := d.mode
 	// get Unix permission bits - golang and Rock Ridge use the same ones
 	modes |= uint32(m & 0o777)
-	// get setuid and setgid
-	modes |= uint32(m & os.ModeSetuid)
-	modes |= uint32(m & os.ModeSetgid)
-	// save swapped text mode seems to have no parallel
-	if d.saveSwapText {
+	// get setuid and setgid - Go uses different bit positions than POSIX
+	if m&os.ModeSetuid != 0 {
+		modes |= 0o4000
+	}
+	if m&os.ModeSetgid != 0 {
+		modes |= 0o2000
+	}
+	// save swapped text mode (sticky bit)
+	if m&os.ModeSticky != 0 {
 		modes |= 0o1000
 	}
 	// the rest of the modes do not use the same bits on Rock Ridge and on golang
@@ -341,16 +346,18 @@ func (d rockRidgePosixAttributes) Data() []byte {
 	binary.LittleEndian.PutUint32(ret[24:28], d.gid)
 	binary.BigEndian.PutUint32(ret[28:32], d.gid)
 	if d.length == 44 {
-		binary.LittleEndian.PutUint64(ret[32:40], d.serial)
+		binary.LittleEndian.PutUint32(ret[32:36], d.serial)
+		binary.BigEndian.PutUint32(ret[36:40], d.serial)
 	}
 	return ret
 }
 func (d rockRidgePosixAttributes) Bytes() []byte {
-	ret := make([]byte, 4)
+	data := d.Data()
+	ret := make([]byte, 4, 4+len(data))
 	copy(ret[0:2], rockRidgeSignaturePosixAttributes)
 	ret[2] = uint8(d.Length())
 	ret[3] = d.Version()
-	ret = append(ret, d.Data()...)
+	ret = append(ret, data...)
 	return ret
 }
 func (d rockRidgePosixAttributes) Continuable() bool {
@@ -381,42 +388,45 @@ func (r *rockRidgeExtension) parsePosixAttributes(b []byte) (directoryEntrySyste
 	var m uint32
 	// get Unix permission bits - golang and Rock Ridge use the same ones
 	m |= (modes & 0o777)
-	// get setuid and setgid
-	m |= (modes & uint32(os.ModeSetuid))
-	m |= (modes & uint32(os.ModeSetgid))
-	// save swapped text mode seems to have no parallel
-	var saveSwapText bool
-	if modes&0o01000 != 0 {
-		saveSwapText = true
+	// get setuid and setgid - POSIX uses different bit positions than Go
+	if modes&0o4000 != 0 {
+		m |= uint32(os.ModeSetuid)
 	}
-	// the rest of the modes do not use the same bits on Rock Ridge and on golang, and are exclusive
-	switch {
-	case modes&0o140000 == 0o140000:
+	if modes&0o2000 != 0 {
+		m |= uint32(os.ModeSetgid)
+	}
+	// sticky bit
+	if modes&0o1000 != 0 {
+		m |= uint32(os.ModeSticky)
+	}
+	// the rest of the modes do not use the same bits on Rock Ridge and on golang
+	// use the POSIX file type mask to extract the type
+	switch modes & 0o170000 {
+	case 0o140000:
 		m |= uint32(os.ModeSocket)
-	case modes&0o120000 == 0o120000:
+	case 0o120000:
 		m |= uint32(os.ModeSymlink)
-	case modes&0o20000 == 0o20000:
-		m |= uint32(os.ModeCharDevice | os.ModeDevice)
-	case modes&0o60000 == 0o60000:
+	case 0o060000:
 		m |= uint32(os.ModeDevice)
-	case modes&0o40000 == 0o40000:
+	case 0o020000:
+		m |= uint32(os.ModeCharDevice | os.ModeDevice)
+	case 0o040000:
 		m |= uint32(os.ModeDir)
-	case modes&0o10000 == 0o10000:
+	case 0o010000:
 		m |= uint32(os.ModeNamedPipe)
 	}
 
-	var serial uint64
+	var serial uint32
 	if len(b) == 44 {
-		serial = binary.LittleEndian.Uint64(b[36:44])
+		serial = binary.LittleEndian.Uint32(b[36:40])
 	}
 	return rockRidgePosixAttributes{
-		mode:         os.FileMode(m),
-		saveSwapText: saveSwapText,
-		linkCount:    binary.LittleEndian.Uint32(b[12:16]),
-		uid:          binary.LittleEndian.Uint32(b[20:24]),
-		gid:          binary.LittleEndian.Uint32(b[28:32]),
-		serial:       serial,
-		length:       targetSize,
+		mode:      os.FileMode(m),
+		linkCount: binary.LittleEndian.Uint32(b[12:16]),
+		uid:       binary.LittleEndian.Uint32(b[20:24]),
+		gid:       binary.LittleEndian.Uint32(b[28:32]),
+		serial:    serial,
+		length:    targetSize,
 	}, nil
 }
 
@@ -449,11 +459,12 @@ func (d rockRidgePosixDeviceNumber) Data() []byte {
 	return ret
 }
 func (d rockRidgePosixDeviceNumber) Bytes() []byte {
-	ret := make([]byte, 4)
+	data := d.Data()
+	ret := make([]byte, 4, 4+len(data))
 	copy(ret[0:2], rockRidgeSignaturePosixDeviceNumber)
 	ret[2] = uint8(d.Length())
 	ret[3] = d.Version()
-	ret = append(ret, d.Data()...)
+	ret = append(ret, data...)
 	return ret
 }
 func (d rockRidgePosixDeviceNumber) Continuable() bool {
@@ -600,6 +611,12 @@ func (r *rockRidgeExtension) parseSymlink(b []byte) (directoryEntrySystemUseExte
 	}
 	continued := b[4] == 1
 	name := ""
+	appendComponent := func(component string) {
+		if name != "" && name != "/" {
+			name += "/"
+		}
+		name += component
+	}
 	for i := 5; i < len(b); {
 		// make it easier to work with
 		b2 := b[i:]
@@ -607,14 +624,14 @@ func (r *rockRidgeExtension) parseSymlink(b []byte) (directoryEntrySystemUseExte
 		flags := b2[0]
 		size := b2[1]
 		switch {
-		case flags&0x1 == 0x1:
-			name += "."
-		case flags&0x2 == 0x2:
-			name += ".."
-		case flags&0x3 == 0x3:
+		case flags&0x08 != 0:
 			name = "/"
+		case flags&0x04 != 0:
+			appendComponent("..")
+		case flags&0x02 != 0:
+			appendComponent(".")
 		case size > 0:
-			name += "/" + string(b2[2:2+size])
+			appendComponent(string(b2[2 : 2+size]))
 		}
 
 		i += 2 + int(size)
@@ -668,7 +685,7 @@ func (d rockRidgeName) Bytes() []byte {
 	}
 	b := make([]byte, 0)
 	for i := 0; i < count; i++ {
-		b2 := make([]byte, 5)
+		b2 := make([]byte, 5, 5+len(nameBytes))
 		copy(b2[0:2], rockRidgeSignatureName)
 		// we set size and continuing flag when we are done with this entry
 		b2[3] = d.Version()
@@ -678,6 +695,7 @@ func (d rockRidgeName) Bytes() []byte {
 			copyBytes = nameBytes[:maxComponentSize]
 			continuing = 1
 		}
+		nameBytes = nameBytes[len(copyBytes):]
 		b2 = append(b2, copyBytes...)
 		b2[2] = 5 + uint8(len(copyBytes))
 		flags := 0x0 | continuing
@@ -1115,7 +1133,7 @@ func (d rockRidgeRelocatedDirectory) Signature() string {
 	return rockRidgeSignatureRelocatedDirectory
 }
 func (d rockRidgeRelocatedDirectory) Length() int {
-	return 8
+	return 4
 }
 func (d rockRidgeRelocatedDirectory) Version() uint8 {
 	return 1
@@ -1124,7 +1142,7 @@ func (d rockRidgeRelocatedDirectory) Data() []byte {
 	return []byte{}
 }
 func (d rockRidgeRelocatedDirectory) Bytes() []byte {
-	b := make([]byte, 8)
+	b := make([]byte, 4)
 	copy(b[0:2], rockRidgeSignatureRelocatedDirectory)
 	b[2] = uint8(d.Length())
 	b[3] = d.Version()

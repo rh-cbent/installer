@@ -43,7 +43,7 @@ type instancegroupsInterface interface {
 // Scope is an interfaces that hold used methods.
 type Scope interface {
 	cloud.Machine
-	InstanceSpec(ctx context.Context, log logr.Logger) *compute.Instance
+	InstanceSpec(log logr.Logger) *compute.Instance
 }
 
 // Service implements instances reconciler.

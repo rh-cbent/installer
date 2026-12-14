@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.20.1
+    controller-gen.kubebuilder.io/version: v0.23.0
   name: installconfigs.install.openshift.io
 spec:
   group: install.openshift.io
@@ -386,20 +386,15 @@ spec:
                               Only used if the type is set to UserManaged.
                             type: string
                           type:
-                            allOf:
-                            - enum:
-                              - Managed
-                              - UserManaged
-                              - Disabled
-                            - enum:
-                              - Disabled
-                              - Managed
-                              - UserManaged
                             description: |-
                               Type specifies the boot diagnostics type for the machines created.
                               Defaults as disabled for compute nodes and as managed for control plane
                               nodes.
                               Values allowed are Disabled, Managed and UserManaged.
+                            enum:
+                            - Managed
+                            - UserManaged
+                            - Disabled
                             type: string
                         required:
                         - resourceGroup
@@ -1166,17 +1161,13 @@ spec:
                                 parameters of the VM disks.
                               properties:
                                 diskMode:
-                                  allOf:
-                                  - enum:
-                                    - Standard
-                                    - Flash
-                                  - enum:
-                                    - Standard
-                                    - Flash
                                   default: Standard
                                   description: |-
                                     diskMode specifies the disk mode.
                                     The valid values are Standard and Flash, and the default is Standard.
+                                  enum:
+                                  - Standard
+                                  - Flash
                                   type: string
                                 storageContainer:
                                   description: storageContainer refers to the storage_container
@@ -2063,20 +2054,15 @@ spec:
                                 Only used if the type is set to UserManaged.
                               type: string
                             type:
-                              allOf:
-                              - enum:
-                                - Managed
-                                - UserManaged
-                                - Disabled
-                              - enum:
-                                - Disabled
-                                - Managed
-                                - UserManaged
                               description: |-
                                 Type specifies the boot diagnostics type for the machines created.
                                 Defaults as disabled for compute nodes and as managed for control plane
                                 nodes.
                                 Values allowed are Disabled, Managed and UserManaged.
+                              enum:
+                              - Managed
+                              - UserManaged
+                              - Disabled
                               type: string
                           required:
                           - resourceGroup
@@ -2846,17 +2832,13 @@ spec:
                                   parameters of the VM disks.
                                 properties:
                                   diskMode:
-                                    allOf:
-                                    - enum:
-                                      - Standard
-                                      - Flash
-                                    - enum:
-                                      - Standard
-                                      - Flash
                                     default: Standard
                                     description: |-
                                       diskMode specifies the disk mode.
                                       The valid values are Standard and Flash, and the default is Standard.
+                                    enum:
+                                    - Standard
+                                    - Flash
                                     type: string
                                   storageContainer:
                                     description: storageContainer refers to the storage_container
@@ -3698,20 +3680,15 @@ spec:
                               Only used if the type is set to UserManaged.
                             type: string
                           type:
-                            allOf:
-                            - enum:
-                              - Managed
-                              - UserManaged
-                              - Disabled
-                            - enum:
-                              - Disabled
-                              - Managed
-                              - UserManaged
                             description: |-
                               Type specifies the boot diagnostics type for the machines created.
                               Defaults as disabled for compute nodes and as managed for control plane
                               nodes.
                               Values allowed are Disabled, Managed and UserManaged.
+                            enum:
+                            - Managed
+                            - UserManaged
+                            - Disabled
                             type: string
                         required:
                         - resourceGroup
@@ -4478,17 +4455,13 @@ spec:
                                 parameters of the VM disks.
                               properties:
                                 diskMode:
-                                  allOf:
-                                  - enum:
-                                    - Standard
-                                    - Flash
-                                  - enum:
-                                    - Standard
-                                    - Flash
                                   default: Standard
                                   description: |-
                                     diskMode specifies the disk mode.
                                     The valid values are Standard and Flash, and the default is Standard.
+                                  enum:
+                                  - Standard
+                                  - Flash
                                   type: string
                                 storageContainer:
                                   description: storageContainer refers to the storage_container
@@ -5883,20 +5856,15 @@ spec:
                               Only used if the type is set to UserManaged.
                             type: string
                           type:
-                            allOf:
-                            - enum:
-                              - Managed
-                              - UserManaged
-                              - Disabled
-                            - enum:
-                              - Disabled
-                              - Managed
-                              - UserManaged
                             description: |-
                               Type specifies the boot diagnostics type for the machines created.
                               Defaults as disabled for compute nodes and as managed for control plane
                               nodes.
                               Values allowed are Disabled, Managed and UserManaged.
+                            enum:
+                            - Managed
+                            - UserManaged
+                            - Disabled
                             type: string
                         required:
                         - resourceGroup
@@ -7545,17 +7513,13 @@ spec:
                                 parameters of the VM disks.
                               properties:
                                 diskMode:
-                                  allOf:
-                                  - enum:
-                                    - Standard
-                                    - Flash
-                                  - enum:
-                                    - Standard
-                                    - Flash
                                   default: Standard
                                   description: |-
                                     diskMode specifies the disk mode.
                                     The valid values are Standard and Flash, and the default is Standard.
+                                  enum:
+                                  - Standard
+                                  - Flash
                                   type: string
                                 storageContainer:
                                   description: storageContainer refers to the storage_container
@@ -9006,18 +8970,14 @@ spec:
                             object in vCenter.
                           type: string
                         regionType:
-                          allOf:
-                          - enum:
-                            - HostGroup
-                            - Datacenter
-                            - ComputeCluster
-                          - enum:
-                            - Datacenter
-                            - ComputeCluster
                           description: |-
                             regionType is the type of failure domain region, the current values are "Datacenter" and "ComputeCluster"
                             When regionType is Datacenter the zoneType must be ComputeCluster.
                             When regionType is ComputeCluster the zoneType must be HostGroup
+                          enum:
+                          - HostGroup
+                          - Datacenter
+                          - ComputeCluster
                           type: string
                         server:
                           description: server is the fully-qualified domain name or
@@ -9113,19 +9073,15 @@ spec:
                             object in vCenter.
                           type: string
                         zoneType:
-                          allOf:
-                          - enum:
-                            - HostGroup
-                            - Datacenter
-                            - ComputeCluster
-                          - enum:
-                            - ComputeCluster
-                            - HostGroup
                           description: |-
                             When zoneType is ComputeCluster the regionType must be Datacenter
                             When zoneType is HostGroup the regionType must be ComputeCluster
                             If the zoneType is HostGroup topology.hostGroup must be defined and exist in vCenter
                             prior to installation.
+                          enum:
+                          - HostGroup
+                          - Datacenter
+                          - ComputeCluster
                           type: string
                       required:
                       - name

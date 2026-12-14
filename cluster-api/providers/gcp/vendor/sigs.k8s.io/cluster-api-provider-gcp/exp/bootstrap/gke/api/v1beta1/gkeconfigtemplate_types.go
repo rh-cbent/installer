@@ -50,5 +50,5 @@ type GKEConfigTemplateList struct {
 }
 
 func init() {
-	objectTypes = append(objectTypes, &GKEConfigTemplate{}, &GKEConfigTemplateList{})
+	SchemeBuilder.Register(&GKEConfigTemplate{}, &GKEConfigTemplateList{})
 }

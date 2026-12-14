@@ -6,6 +6,7 @@ package validate
 import (
 	"net/url"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -34,12 +35,12 @@ const minDistinctHostsToWarn = 2
 //
 // All findings are warnings: they do not affect validity (see Result.IsValid).
 func (s *SpecValidator) validateDubiousRefs() *Result {
-	res := pools.poolOfResults.BorrowResult()
+	res := validatorPools.results.Borrow()
 
 	baseDir, hasBase := s.localBaseDir()
 
 	remoteHosts := make(map[string]struct{})
-	for _, r := range s.analyzer.AllRefs() {
+	for _, r := range sortedRefs(s.analyzer.AllRefs()) {
 		u := r.GetURL()
 		if u == nil { // Safeguard: a valid spec always yields parseable refs
 			continue
@@ -48,7 +49,7 @@ func (s *SpecValidator) validateDubiousRefs() *Result {
 		// Rule 1: absolute local reference escaping the base path.
 		if refPath, isLocalAbs := absoluteLocalRefPath(r, u); isLocalAbs {
 			if !hasBase || !isBeneathBase(refPath, baseDir) {
-				res.AddWarnings(dubiousAbsoluteRefMsg(r.String()))
+				res.addWarningsAt(s.refLocations.at(r.String()), dubiousAbsoluteRefMsg(r.String()))
 			}
 			continue
 		}
@@ -93,8 +94,10 @@ func absoluteLocalRefPath(r spec.Ref, u *url.URL) (string, bool) {
 		// Remote (http/https) or protocol-relative //host/path: handled by Rule 2.
 		return "", false
 	case len(u.Scheme) == 1:
-		// Windows drive letter: reconstruct from the authored ref string.
-		return cleanRefPath(r.String()), true
+		// Windows drive letter: reconstruct from the authored ref string, without its fragment.
+		pth, _, _ := strings.Cut(r.String(), "#")
+
+		return cleanRefPath(pth), true
 	case !r.HasFullURL && r.HasFullFilePath:
 		return cleanRefPath(u.Path), true
 	default:
@@ -131,15 +134,26 @@ func (s *SpecValidator) localBaseDir() (string, bool) {
 	if u, err := url.Parse(specPath); err == nil && u.Scheme != "" {
 		switch {
 		case u.Scheme == "file":
-			specPath = u.Path
+			return path.Dir(cleanRefPath(u.Path)), true
 		case len(u.Scheme) == 1: // Windows drive letter, treat as local
-			// keep specPath as-is (authored path)
+			return path.Dir(cleanRefPath(specPath)), true
 		default: // http, https, ... : no local base
 			return "", false
 		}
 	}
 
+	// A relative spec path is relative to the working directory. Make it absolute, so that it
+	// compares with an absolute $ref.
+	if abs, err := filepath.Abs(specPath); err == nil {
+		specPath = abs
+	}
+
 	return path.Dir(cleanRefPath(specPath)), true
+}
+
+// isUNCFileURL reports whether r is a file:// URL with a remote host, such as file://host/share/x.
+func isUNCFileURL(r spec.Ref, u *url.URL) bool {
+	return r.HasFileScheme && u.Host != "" && !isDriveHost(u.Host)
 }
 
 // isBeneathBase reports whether the cleaned target path is located within baseDir, i.e. it does

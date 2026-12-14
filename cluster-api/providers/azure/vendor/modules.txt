@@ -1471,7 +1471,7 @@ sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualnetworklinkclient/mock_virt
 # sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader v0.8.4
 ## explicit; go 1.24.6
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader
-# sigs.k8s.io/cluster-api v1.14.2
+# sigs.k8s.io/cluster-api v1.14.3
 ## explicit; go 1.26.0
 sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3
 sigs.k8s.io/cluster-api/controllers/clustercache
@@ -1500,7 +1500,7 @@ sigs.k8s.io/cluster-api/util/secret
 sigs.k8s.io/cluster-api/util/topology
 sigs.k8s.io/cluster-api/util/version
 sigs.k8s.io/cluster-api/version
-# sigs.k8s.io/cluster-api-provider-azure v1.27.1-0.20261027185733-b40aeba7879b
+# sigs.k8s.io/cluster-api-provider-azure v1.28.1
 ## explicit; go 1.26.0
 sigs.k8s.io/cluster-api-provider-azure
 sigs.k8s.io/cluster-api-provider-azure/api/v1beta1
@@ -1567,7 +1567,7 @@ sigs.k8s.io/cluster-api-provider-azure/util/tele
 sigs.k8s.io/cluster-api-provider-azure/util/versions
 sigs.k8s.io/cluster-api-provider-azure/util/webhook
 sigs.k8s.io/cluster-api-provider-azure/version
-# sigs.k8s.io/cluster-api/api v1.14.2
+# sigs.k8s.io/cluster-api/api v1.14.3
 ## explicit; go 1.26.0
 sigs.k8s.io/cluster-api/api/bootstrap/kubeadm/v1beta2
 sigs.k8s.io/cluster-api/api/core/v1beta1

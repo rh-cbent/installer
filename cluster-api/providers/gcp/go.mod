@@ -2,7 +2,7 @@ module openshift/installer/cluster-api/providers/gcp
 
 go 1.26.0
 
-require sigs.k8s.io/cluster-api-provider-gcp v1.13.1-0.20261007182012-ab974db591c8
+require sigs.k8s.io/cluster-api-provider-gcp v1.13.1
 
 require (
 	cel.dev/expr v0.25.2 // indirect

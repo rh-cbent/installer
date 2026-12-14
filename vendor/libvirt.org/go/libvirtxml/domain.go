@@ -29,6 +29,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -43,13 +44,16 @@ type DomainControllerPCIModel struct {
 }
 
 type DomainControllerPCITarget struct {
-	ChassisNr *uint
-	Chassis   *uint
-	Port      *uint
-	BusNr     *uint
-	Index     *uint
-	NUMANode  *uint
-	Hotplug   string
+	ChassisNr  *uint
+	Chassis    *uint
+	Port       *uint
+	BusNr      *uint
+	Index      *uint
+	NUMANode   *uint
+	Hotplug    string
+	MemReserve *uint64
+	Speed      string
+	Width      string
 }
 
 type DomainControllerPCI struct {
@@ -77,16 +81,34 @@ type DomainControllerXenBus struct {
 	MaxEventChannels uint `xml:"maxEventChannels,attr,omitempty"`
 }
 
+type DomainControllerNVME struct {
+	Serial string `xml:"serial,omitempty"`
+}
+
+type DomainControllerDriverIOThreads struct {
+	IOThread []DomainControllerDriverIOThread `xml:"iothread"`
+}
+
+type DomainControllerDriverIOThread struct {
+	ID     uint                                  `xml:"id,attr"`
+	Queues []DomainControllerDriverIOThreadQueue `xml:"queue"`
+}
+
+type DomainControllerDriverIOThreadQueue struct {
+	ID uint `xml:"id,attr"`
+}
+
 type DomainControllerDriver struct {
-	Queues     *uint  `xml:"queues,attr"`
-	CmdPerLUN  *uint  `xml:"cmd_per_lun,attr"`
-	MaxSectors *uint  `xml:"max_sectors,attr"`
-	IOEventFD  string `xml:"ioeventfd,attr,omitempty"`
-	IOThread   uint   `xml:"iothread,attr,omitempty"`
-	IOMMU      string `xml:"iommu,attr,omitempty"`
-	ATS        string `xml:"ats,attr,omitempty"`
-	Packed     string `xml:"packed,attr,omitempty"`
-	PagePerVQ  string `xml:"page_per_vq,attr,omitempty"`
+	Queues     *uint                            `xml:"queues,attr"`
+	CmdPerLUN  *uint                            `xml:"cmd_per_lun,attr"`
+	MaxSectors *uint                            `xml:"max_sectors,attr"`
+	IOEventFD  string                           `xml:"ioeventfd,attr,omitempty"`
+	IOThread   uint                             `xml:"iothread,attr,omitempty"`
+	IOMMU      string                           `xml:"iommu,attr,omitempty"`
+	ATS        string                           `xml:"ats,attr,omitempty"`
+	Packed     string                           `xml:"packed,attr,omitempty"`
+	PagePerVQ  string                           `xml:"page_per_vq,attr,omitempty"`
+	IOThreads  *DomainControllerDriverIOThreads `xml:"iothreads"`
 }
 
 type DomainController struct {
@@ -99,6 +121,7 @@ type DomainController struct {
 	USB          *DomainControllerUSB          `xml:"-"`
 	VirtIOSerial *DomainControllerVirtIOSerial `xml:"-"`
 	XenBus       *DomainControllerXenBus       `xml:"-"`
+	NVME         *DomainControllerNVME         `xml:"-"`
 	ACPI         *DomainDeviceACPI             `xml:"acpi"`
 	Alias        *DomainAlias                  `xml:"alias"`
 	Address      *DomainAddress                `xml:"address"`
@@ -146,9 +169,10 @@ type DomainDiskSourceTimeout struct {
 type DomainDiskReservationsSource DomainChardevSource
 
 type DomainDiskReservations struct {
-	Enabled string                        `xml:"enabled,attr,omitempty"`
-	Managed string                        `xml:"managed,attr,omitempty"`
-	Source  *DomainDiskReservationsSource `xml:"source"`
+	Enabled   string                        `xml:"enabled,attr,omitempty"`
+	Managed   string                        `xml:"managed,attr,omitempty"`
+	Migration string                        `xml:"migration,attr,omitempty"`
+	Source    *DomainDiskReservationsSource `xml:"source"`
 }
 
 type DomainDiskSource struct {
@@ -160,6 +184,7 @@ type DomainDiskSource struct {
 	NVME          *DomainDiskSourceNVME      `xml:"-"`
 	VHostUser     *DomainDiskSourceVHostUser `xml:"-"`
 	VHostVDPA     *DomainDiskSourceVHostVDPA `xml:"-"`
+	Ctl           *DomainDiskSourceCtl       `xml:"-"`
 	StartupPolicy string                     `xml:"startupPolicy,attr,omitempty"`
 	Index         uint                       `xml:"index,attr,omitempty"`
 	Encryption    *DomainDiskEncryption      `xml:"encryption"`
@@ -169,6 +194,12 @@ type DomainDiskSource struct {
 	Cookies       *DomainDiskCookies         `xml:"cookies"`
 	Readahead     *DomainDiskSourceReadahead `xml:"readahead"`
 	Timeout       *DomainDiskSourceTimeout   `xml:"timeout"`
+	DataStore     *DomainDiskDataStore       `xml:"dataStore"`
+}
+
+type DomainDiskDataStore struct {
+	Format *DomainDiskFormat `xml:"format"`
+	Source *DomainDiskSource `xml:"source"`
 }
 
 type DomainDiskSlices struct {
@@ -198,8 +229,9 @@ type DomainDiskSourceNVMEPCI struct {
 }
 
 type DomainDiskSourceBlock struct {
-	Dev      string                 `xml:"dev,attr,omitempty"`
-	SecLabel []DomainDeviceSecLabel `xml:"seclabel"`
+	Dev               string                 `xml:"dev,attr,omitempty"`
+	AcceptReadOnlyDev string                 `xml:"accept-read-only-dev,attr,omitempty"`
+	SecLabel          []DomainDeviceSecLabel `xml:"seclabel"`
 }
 
 type DomainDiskSourceDir struct {
@@ -267,6 +299,10 @@ type DomainDiskSourceVHostVDPA struct {
 	Dev string `xml:"dev,attr"`
 }
 
+type DomainDiskSourceCtl struct {
+	Dev string `xml:"dev,attr"`
+}
+
 type DomainDiskMetadataCache struct {
 	MaxSize *DomainDiskMetadataCacheSize `xml:"max_size"`
 }
@@ -287,6 +323,24 @@ type DomainDiskIOThread struct {
 
 type DomainDiskIOThreadQueue struct {
 	ID uint `xml:"id,attr"`
+}
+
+type DomainDiskStatistics struct {
+	Statistic        []DomainDiskStatistic        `xml:"statistic"`
+	LatencyHistogram []DomainDiskLatencyHistogram `xml:"latency-histogram"`
+}
+
+type DomainDiskStatistic struct {
+	Interval uint `xml:"interval,attr"`
+}
+
+type DomainDiskLatencyHistogram struct {
+	Type string                          `xml:"type,attr,omitempty"`
+	Bin  []DomainDiskLatencyHistogramBin `xml:"bin"`
+}
+
+type DomainDiskLatencyHistogramBin struct {
+	Start uint `xml:"start,attr"`
 }
 
 type DomainDiskDriver struct {
@@ -311,6 +365,7 @@ type DomainDiskDriver struct {
 	Packed         string                   `xml:"packed,attr,omitempty"`
 	PagePerVQ      string                   `xml:"page_per_vq,attr,omitempty"`
 	MetadataCache  *DomainDiskMetadataCache `xml:"metadata_cache"`
+	Statistics     *DomainDiskStatistics    `xml:"statistics"`
 }
 
 type DomainDiskTarget struct {
@@ -319,6 +374,8 @@ type DomainDiskTarget struct {
 	Tray         string `xml:"tray,attr,omitempty"`
 	Removable    string `xml:"removable,attr,omitempty"`
 	RotationRate uint   `xml:"rotation_rate,attr,omitempty"`
+	DPOFUA       string `xml:"dpofua,attr,omitempty"`
+	FUA          string `xml:"fua,attr,omitempty"`
 }
 
 type DomainDiskEncryption struct {
@@ -360,6 +417,14 @@ type DomainDiskIOTune struct {
 	GroupName              string `xml:"group_name,omitempty"`
 }
 
+type ThrottleFilter struct {
+	Group string `xml:"group,attr"`
+}
+
+type ThrottleFilters struct {
+	ThrottleFilter []ThrottleFilter `xml:"throttlefilter"`
+}
+
 type DomainDiskGeometry struct {
 	Cylinders uint   `xml:"cyls,attr"`
 	Headers   uint   `xml:"heads,attr"`
@@ -368,9 +433,9 @@ type DomainDiskGeometry struct {
 }
 
 type DomainDiskBlockIO struct {
-	LogicalBlockSize   uint `xml:"logical_block_size,attr,omitempty"`
-	PhysicalBlockSize  uint `xml:"physical_block_size,attr,omitempty"`
-	DiscardGranularity uint `xml:"discard_granularity,attr,omitempty"`
+	LogicalBlockSize   uint  `xml:"logical_block_size,attr,omitempty"`
+	PhysicalBlockSize  uint  `xml:"physical_block_size,attr,omitempty"`
+	DiscardGranularity *uint `xml:"discard_granularity,attr"`
 }
 
 type DomainDiskFormat struct {
@@ -398,34 +463,35 @@ type DomainBackendDomain struct {
 }
 
 type DomainDisk struct {
-	XMLName       xml.Name                `xml:"disk"`
-	Device        string                  `xml:"device,attr,omitempty"`
-	RawIO         string                  `xml:"rawio,attr,omitempty"`
-	SGIO          string                  `xml:"sgio,attr,omitempty"`
-	Snapshot      string                  `xml:"snapshot,attr,omitempty"`
-	Model         string                  `xml:"model,attr,omitempty"`
-	Driver        *DomainDiskDriver       `xml:"driver"`
-	Auth          *DomainDiskAuth         `xml:"auth"`
-	Source        *DomainDiskSource       `xml:"source"`
-	BackingStore  *DomainDiskBackingStore `xml:"backingStore"`
-	BackendDomain *DomainBackendDomain    `xml:"backenddomain"`
-	Geometry      *DomainDiskGeometry     `xml:"geometry"`
-	BlockIO       *DomainDiskBlockIO      `xml:"blockio"`
-	Mirror        *DomainDiskMirror       `xml:"mirror"`
-	Target        *DomainDiskTarget       `xml:"target"`
-	IOTune        *DomainDiskIOTune       `xml:"iotune"`
-	ReadOnly      *DomainDiskReadOnly     `xml:"readonly"`
-	Shareable     *DomainDiskShareable    `xml:"shareable"`
-	Transient     *DomainDiskTransient    `xml:"transient"`
-	Serial        string                  `xml:"serial,omitempty"`
-	WWN           string                  `xml:"wwn,omitempty"`
-	Vendor        string                  `xml:"vendor,omitempty"`
-	Product       string                  `xml:"product,omitempty"`
-	Encryption    *DomainDiskEncryption   `xml:"encryption"`
-	Boot          *DomainDeviceBoot       `xml:"boot"`
-	ACPI          *DomainDeviceACPI       `xml:"acpi"`
-	Alias         *DomainAlias            `xml:"alias"`
-	Address       *DomainAddress          `xml:"address"`
+	XMLName         xml.Name                `xml:"disk"`
+	Device          string                  `xml:"device,attr,omitempty"`
+	RawIO           string                  `xml:"rawio,attr,omitempty"`
+	SGIO            string                  `xml:"sgio,attr,omitempty"`
+	Snapshot        string                  `xml:"snapshot,attr,omitempty"`
+	Model           string                  `xml:"model,attr,omitempty"`
+	Driver          *DomainDiskDriver       `xml:"driver"`
+	Auth            *DomainDiskAuth         `xml:"auth"`
+	Source          *DomainDiskSource       `xml:"source"`
+	BackingStore    *DomainDiskBackingStore `xml:"backingStore"`
+	BackendDomain   *DomainBackendDomain    `xml:"backenddomain"`
+	Geometry        *DomainDiskGeometry     `xml:"geometry"`
+	BlockIO         *DomainDiskBlockIO      `xml:"blockio"`
+	Mirror          *DomainDiskMirror       `xml:"mirror"`
+	Target          *DomainDiskTarget       `xml:"target"`
+	IOTune          *DomainDiskIOTune       `xml:"iotune"`
+	ThrottleFilters *ThrottleFilters        `xml:"throttlefilters"`
+	ReadOnly        *DomainDiskReadOnly     `xml:"readonly"`
+	Shareable       *DomainDiskShareable    `xml:"shareable"`
+	Transient       *DomainDiskTransient    `xml:"transient"`
+	Serial          string                  `xml:"serial,omitempty"`
+	WWN             string                  `xml:"wwn,omitempty"`
+	Vendor          string                  `xml:"vendor,omitempty"`
+	Product         string                  `xml:"product,omitempty"`
+	Encryption      *DomainDiskEncryption   `xml:"encryption"`
+	Boot            *DomainDeviceBoot       `xml:"boot"`
+	ACPI            *DomainDeviceACPI       `xml:"acpi"`
+	Alias           *DomainAlias            `xml:"alias"`
+	Address         *DomainAddress          `xml:"address"`
 }
 
 type DomainFilesystemDriver struct {
@@ -515,6 +581,10 @@ type DomainFilesystemBinaryThreadPool struct {
 	Size uint `xml:"size,attr,omitempty"`
 }
 
+type DomainFilesystemBinaryOpenFiles struct {
+	Max uint `xml:"max,attr,"`
+}
+
 type DomainFilesystemBinary struct {
 	Path       string                            `xml:"path,attr,omitempty"`
 	XAttr      string                            `xml:"xattr,attr,omitempty"`
@@ -522,6 +592,7 @@ type DomainFilesystemBinary struct {
 	Sandbox    *DomainFilesystemBinarySandbox    `xml:"sandbox"`
 	Lock       *DomainFilesystemBinaryLock       `xml:"lock"`
 	ThreadPool *DomainFilesystemBinaryThreadPool `xml:"thread_pool"`
+	OpenFiles  *DomainFilesystemBinaryOpenFiles  `xml:"openfiles"`
 }
 
 type DomainFilesystemIDMapEntry struct {
@@ -566,22 +637,27 @@ type DomainInterfaceModel struct {
 	Type string `xml:"type,attr"`
 }
 
+type DomainInterfaceSourceVHostUser struct {
+	Chardev *DomainChardevSource `xml:"-"`
+	Dev     string               `xml:"-"`
+}
+
 type DomainInterfaceSource struct {
-	User      *DomainInterfaceSourceUser     `xml:"-"`
-	Ethernet  *DomainInterfaceSourceEthernet `xml:"-"`
-	VHostUser *DomainChardevSource           `xml:"-"`
-	Server    *DomainInterfaceSourceServer   `xml:"-"`
-	Client    *DomainInterfaceSourceClient   `xml:"-"`
-	MCast     *DomainInterfaceSourceMCast    `xml:"-"`
-	Network   *DomainInterfaceSourceNetwork  `xml:"-"`
-	Bridge    *DomainInterfaceSourceBridge   `xml:"-"`
-	Internal  *DomainInterfaceSourceInternal `xml:"-"`
-	Direct    *DomainInterfaceSourceDirect   `xml:"-"`
-	Hostdev   *DomainInterfaceSourceHostdev  `xml:"-"`
-	UDP       *DomainInterfaceSourceUDP      `xml:"-"`
-	VDPA      *DomainInterfaceSourceVDPA     `xml:"-"`
-	Null      *DomainInterfaceSourceNull     `xml:"-"`
-	VDS       *DomainInterfaceSourceVDS      `xml:"-"`
+	User      *DomainInterfaceSourceUser      `xml:"-"`
+	Ethernet  *DomainInterfaceSourceEthernet  `xml:"-"`
+	VHostUser *DomainInterfaceSourceVHostUser `xml:"-"`
+	Server    *DomainInterfaceSourceServer    `xml:"-"`
+	Client    *DomainInterfaceSourceClient    `xml:"-"`
+	MCast     *DomainInterfaceSourceMCast     `xml:"-"`
+	Network   *DomainInterfaceSourceNetwork   `xml:"-"`
+	Bridge    *DomainInterfaceSourceBridge    `xml:"-"`
+	Internal  *DomainInterfaceSourceInternal  `xml:"-"`
+	Direct    *DomainInterfaceSourceDirect    `xml:"-"`
+	Hostdev   *DomainInterfaceSourceHostdev   `xml:"-"`
+	UDP       *DomainInterfaceSourceUDP       `xml:"-"`
+	VDPA      *DomainInterfaceSourceVDPA      `xml:"-"`
+	Null      *DomainInterfaceSourceNull      `xml:"-"`
+	VDS       *DomainInterfaceSourceVDS       `xml:"-"`
 }
 
 type DomainInterfaceSourceUser struct {
@@ -665,9 +741,9 @@ type DomainInterfaceSourceNull struct {
 
 type DomainInterfaceSourceVDS struct {
 	SwitchID     string `xml:"switchid,attr"`
-	PortID       int    `xml:"portid,attr"`
-	PortGroupID  string `xml:"portgroupid,attr"`
-	ConnectionID int    `xml:"connectionid,attr"`
+	PortID       int    `xml:"portid,attr,omitempty"`
+	PortGroupID  string `xml:"portgroupid,attr,omitempty"`
+	ConnectionID int    `xml:"connectionid,attr,omitempty"`
 }
 
 type DomainInterfaceSourceLocal struct {
@@ -808,10 +884,12 @@ type DomainInterfaceFilterParam struct {
 }
 
 type DomainInterfaceBackend struct {
-	Type    string `xml:"type,attr,omitempty"`
-	Tap     string `xml:"tap,attr,omitempty"`
-	VHost   string `xml:"vhost,attr,omitempty"`
-	LogFile string `xml:"logFile,attr,omitempty"`
+	Type     string `xml:"type,attr,omitempty"`
+	Tap      string `xml:"tap,attr,omitempty"`
+	VHost    string `xml:"vhost,attr,omitempty"`
+	LogFile  string `xml:"logFile,attr,omitempty"`
+	Hostname string `xml:"hostname,attr,omitempty"`
+	FQDN     string `xml:"fqdn,attr,omitempty"`
 }
 
 type DomainInterfaceTune struct {
@@ -849,7 +927,7 @@ type DomainInterfaceIP struct {
 
 type DomainInterfaceRoute struct {
 	Family  string `xml:"family,attr,omitempty"`
-	Address string `xml:"address,attr"`
+	Address string `xml:"address,attr,omitempty"`
 	Netmask string `xml:"netmask,attr,omitempty"`
 	Prefix  uint   `xml:"prefix,attr,omitempty"`
 	Gateway string `xml:"gateway,attr"`
@@ -1056,7 +1134,8 @@ type DomainAlias struct {
 }
 
 type DomainDeviceACPI struct {
-	Index uint `xml:"index,attr,omitempty"`
+	Index   uint   `xml:"index,attr,omitempty"`
+	Nodeset string `xml:"nodeset,attr,omitempty"`
 }
 
 type DomainAddressPCI struct {
@@ -1304,6 +1383,7 @@ type DomainGraphicVNC struct {
 	Connected     string                  `xml:"connected,attr,omitempty"`
 	PowerControl  string                  `xml:"powerControl,attr,omitempty"`
 	Listen        string                  `xml:"listen,attr,omitempty"`
+	Wait          string                  `xml:"wait,attr,omitempty"`
 	Listeners     []DomainGraphicListener `xml:"listen"`
 }
 
@@ -1312,6 +1392,8 @@ type DomainGraphicRDP struct {
 	AutoPort    string                  `xml:"autoport,attr,omitempty"`
 	ReplaceUser string                  `xml:"replaceUser,attr,omitempty"`
 	MultiUser   string                  `xml:"multiUser,attr,omitempty"`
+	Username    string                  `xml:"username,attr,omitempty"`
+	Passwd      string                  `xml:"passwd,attr,omitempty"`
 	Listen      string                  `xml:"listen,attr,omitempty"`
 	Listeners   []DomainGraphicListener `xml:"listen"`
 }
@@ -1433,7 +1515,7 @@ type DomainVideoResolution struct {
 }
 
 type DomainVideoModel struct {
-	Type       string                 `xml:"type,attr"`
+	Type       string                 `xml:"type,attr,omitempty"`
 	Heads      uint                   `xml:"heads,attr,omitempty"`
 	Ram        uint                   `xml:"ram,attr,omitempty"`
 	VRam       uint                   `xml:"vram,attr,omitempty"`
@@ -1441,6 +1523,8 @@ type DomainVideoModel struct {
 	VGAMem     uint                   `xml:"vgamem,attr,omitempty"`
 	Primary    string                 `xml:"primary,attr,omitempty"`
 	Blob       string                 `xml:"blob,attr,omitempty"`
+	EDID       string                 `xml:"edid,attr,omitempty"`
+	Device     string                 `xml:"device,attr,omitempty"`
 	Accel      *DomainVideoAccel      `xml:"acceleration"`
 	Resolution *DomainVideoResolution `xml:"resolution"`
 }
@@ -1516,6 +1600,13 @@ type DomainPanic struct {
 	Address *DomainAddress    `xml:"address"`
 }
 
+type DomainSoundDriver struct {
+	IOMMU     string `xml:"iommu,attr,omitempty"`
+	ATS       string `xml:"ats,attr,omitempty"`
+	Packed    string `xml:"packed,attr,omitempty"`
+	PagePerVQ string `xml:"page_per_vq,attr,omitempty"`
+}
+
 type DomainSoundCodec struct {
 	Type string `xml:"type,attr"`
 }
@@ -1524,10 +1615,12 @@ type DomainSound struct {
 	XMLName      xml.Name           `xml:"sound"`
 	Model        string             `xml:"model,attr"`
 	MultiChannel string             `xml:"multichannel,attr,omitempty"`
+	Streams      uint               `xml:"streams,attr,omitempty"`
 	Codec        []DomainSoundCodec `xml:"codec"`
 	Audio        *DomainSoundAudio  `xml:"audio"`
 	ACPI         *DomainDeviceACPI  `xml:"acpi"`
 	Alias        *DomainAlias       `xml:"alias"`
+	Driver       *DomainSoundDriver `xml:"driver"`
 	Address      *DomainAddress     `xml:"address"`
 }
 
@@ -1735,8 +1828,15 @@ type DomainHostdevSubsysUSB struct {
 }
 
 type DomainHostdevSubsysUSBSource struct {
-	GuestReset string            `xml:"guestReset,attr,omitempty"`
-	Address    *DomainAddressUSB `xml:"address"`
+	GuestReset    string                        `xml:"guestReset,attr,omitempty"`
+	StartUpPolicy string                        `xml:"startupPolicy,attr,omitempty"`
+	Address       *DomainAddressUSB             `xml:"address"`
+	Product       *DomainHostDevProductVendorID `xml:"product"`
+	Vendor        *DomainHostDevProductVendorID `xml:"vendor"`
+}
+
+type DomainHostDevProductVendorID struct {
+	ID string `xml:"id,attr,omitempty"`
 }
 
 type DomainHostdevSubsysSCSI struct {
@@ -1792,8 +1892,10 @@ type DomainHostdevSubsysPCISource struct {
 }
 
 type DomainHostdevSubsysPCIDriver struct {
-	Name  string `xml:"name,attr,omitempty"`
-	Model string `xml:"model,attr,omitempty"`
+	Name    string `xml:"name,attr,omitempty"`
+	Model   string `xml:"model,attr,omitempty"`
+	IommuFD string `xml:"iommufd,attr,omitempty"`
+	ATS     string `xml:"ats,attr,omitempty"`
 }
 
 type DomainHostdevSubsysPCI struct {
@@ -1936,11 +2038,19 @@ type DomainMemorydevTarget struct {
 	Address         *DomainMemorydevTargetAddress   `xml:"address"`
 }
 
+type DomainMemorydevDriver struct {
+	IOMMU     string `xml:"iommu,attr,omitempty"`
+	ATS       string `xml:"ats,attr,omitempty"`
+	Packed    string `xml:"packed,attr,omitempty"`
+	PagePerVQ string `xml:"page_per_vq,attr,omitempty"`
+}
+
 type DomainMemorydev struct {
 	XMLName xml.Name               `xml:"memory"`
 	Model   string                 `xml:"model,attr"`
 	Access  string                 `xml:"access,attr,omitempty"`
 	Discard string                 `xml:"discard,attr,omitempty"`
+	Driver  *DomainMemorydevDriver `xml:"driver"`
 	UUID    string                 `xml:"uuid,omitempty"`
 	Source  *DomainMemorydevSource `xml:"source"`
 	Target  *DomainMemorydevTarget `xml:"target"`
@@ -1974,11 +2084,32 @@ type DomainIOMMU struct {
 }
 
 type DomainIOMMUDriver struct {
-	IntRemap    string `xml:"intremap,attr,omitempty"`
-	CachingMode string `xml:"caching_mode,attr,omitempty"`
-	EIM         string `xml:"eim,attr,omitempty"`
-	IOTLB       string `xml:"iotlb,attr,omitempty"`
-	AWBits      uint   `xml:"aw_bits,attr,omitempty"`
+	IntRemap       string                    `xml:"intremap,attr,omitempty"`
+	CachingMode    string                    `xml:"caching_mode,attr,omitempty"`
+	EIM            string                    `xml:"eim,attr,omitempty"`
+	IOTLB          string                    `xml:"iotlb,attr,omitempty"`
+	AWBits         uint                      `xml:"aw_bits,attr,omitempty"`
+	DMATranslation string                    `xml:"dma_translation,attr,omitempty"`
+	Passthrough    string                    `xml:"passthrough,attr,omitempty"`
+	XTSup          string                    `xml:"xtsup,attr,omitempty"`
+	PCIBus         uint                      `xml:"pciBus,attr,omitempty"`
+	Accel          string                    `xml:"accel,attr,omitempty"`
+	CMDQV          string                    `xml:"cmdqv,attr,omitempty"`
+	ATS            string                    `xml:"ats,attr,omitempty"`
+	RIL            string                    `xml:"ril,attr,omitempty"`
+	SSIDSize       string                    `xml:"ssidsize,attr,omitempty"`
+	OAS            string                    `xml:"oas,attr,omitempty"`
+	ScalableMode   string                    `xml:"scalable_mode,attr,omitempty"`
+	FSTS           string                    `xml:"fsts,attr,omitempty"`
+	PASIDBits      uint                      `xml:"pasid_bits,attr,omitempty"`
+	SVM            string                    `xml:"svm,attr,omitempty"`
+	Granule        *DomainIOMMUDriverGranule `xml:"granule"`
+}
+
+type DomainIOMMUDriverGranule struct {
+	Size uint   `xml:"size,attr,omitempty"`
+	Unit string `xml:"unit,attr,omitempty"`
+	Mode string `xml:"mode,attr,omitempty"`
 }
 
 type DomainNVRAM struct {
@@ -2040,7 +2171,31 @@ type DomainTPMBackendEmulator struct {
 	Version         string                      `xml:"version,attr,omitempty"`
 	Encryption      *DomainTPMBackendEncryption `xml:"encryption"`
 	PersistentState string                      `xml:"persistent_state,attr,omitempty"`
+	Debug           uint                        `xml:"debug,attr,omitempty"`
+	Backup          string                      `xml:"backup,attr,omitempty"`
+	FSync           string                      `xml:"fsync,attr,omitempty"`
 	ActivePCRBanks  *DomainTPMBackendPCRBanks   `xml:"active_pcr_banks"`
+	Source          *DomainTPMBackendSource     `xml:"source"`
+	Profile         *DomainTPMBackendProfile    `xml:"profile"`
+}
+
+type DomainTPMBackendProfile struct {
+	Source         string `xml:"source,attr,omitempty"`
+	RemoveDisabled string `xml:"removeDisabled,attr,omitempty"`
+	Name           string `xml:"name,attr,omitempty"`
+}
+
+type DomainTPMBackendSource struct {
+	File *DomainTPMBackendSourceFile `xml:"-"`
+	Dir  *DomainTPMBackendSourceDir  `xml:"-"`
+}
+
+type DomainTPMBackendSourceFile struct {
+	Path string `xml:"path,attr,omitempty"`
+}
+
+type DomainTPMBackendSourceDir struct {
+	Path string `xml:"path,attr,omitempty"`
 }
 
 type DomainTPMBackendPCRBanks struct {
@@ -2119,6 +2274,20 @@ type DomainCryptoBackendBuiltIn struct {
 type DomainCryptoBackendLKCF struct {
 }
 
+type DomainPStore struct {
+	Backend string            `xml:"backend,attr"`
+	Path    string            `xml:"path"`
+	Size    DomainPStoreSize  `xml:"size"`
+	ACPI    *DomainDeviceACPI `xml:"acpi"`
+	Alias   *DomainAlias      `xml:"alias"`
+	Address *DomainAddress    `xml:"address"`
+}
+
+type DomainPStoreSize struct {
+	Size uint64 `xml:",chardata"`
+	Unit string `xml:"unit,attr"`
+}
+
 type DomainDeviceList struct {
 	Emulator     string              `xml:"emulator,omitempty"`
 	Disks        []DomainDisk        `xml:"disk"`
@@ -2148,9 +2317,11 @@ type DomainDeviceList struct {
 	Panics       []DomainPanic       `xml:"panic"`
 	Shmems       []DomainShmem       `xml:"shmem"`
 	Memorydevs   []DomainMemorydev   `xml:"memory"`
-	IOMMU        *DomainIOMMU        `xml:"iommu"`
+	IOMMU        *DomainIOMMU        `xml:"-"`
+	IOMMUs       []DomainIOMMU       `xml:"iommu"`
 	VSock        *DomainVSock        `xml:"vsock"`
 	Crypto       []DomainCrypto      `xml:"crypto"`
+	PStore       *DomainPStore       `xml:"pstore"`
 }
 
 type DomainMemory struct {
@@ -2223,10 +2394,16 @@ type DomainSMBios struct {
 }
 
 type DomainNVRam struct {
-	NVRam    string            `xml:",chardata"`
-	Source   *DomainDiskSource `xml:"source"`
-	Template string            `xml:"template,attr,omitempty"`
-	Format   string            `xml:"format,attr,omitempty"`
+	NVRam          string            `xml:",chardata"`
+	Source         *DomainDiskSource `xml:"source"`
+	Template       string            `xml:"template,attr,omitempty"`
+	Format         string            `xml:"format,attr,omitempty"`
+	TemplateFormat string            `xml:"templateFormat,attr,omitempty"`
+}
+
+type DomainVarStore struct {
+	Path     string `xml:"path,attr,omitempty"`
+	Template string `xml:"template,attr,omitempty"`
 }
 
 type DomainBootDevice struct {
@@ -2272,7 +2449,7 @@ type DomainSysInfoSMBIOS struct {
 	BaseBoard  []DomainSysInfoBaseBoard `xml:"baseBoard"`
 	Chassis    *DomainSysInfoChassis    `xml:"chassis"`
 	Processor  []DomainSysInfoProcessor `xml:"processor"`
-	Memory     []DomainSysInfoMemory    `xml:"memory"`
+	Memory     []DomainSysInfoMemory    `xml:"memory_device"`
 	OEMStrings *DomainSysInfoOEMStrings `xml:"oemStrings"`
 }
 
@@ -2340,9 +2517,11 @@ type DomainOS struct {
 	InitGroup    string                `xml:"initgroup,omitempty"`
 	Loader       *DomainLoader         `xml:"loader"`
 	NVRam        *DomainNVRam          `xml:"nvram"`
+	VarStore     *DomainVarStore       `xml:"varstore"`
 	Kernel       string                `xml:"kernel,omitempty"`
 	Initrd       string                `xml:"initrd,omitempty"`
 	Cmdline      string                `xml:"cmdline,omitempty"`
+	Shim         string                `xml:"shim,omitempty"`
 	DTB          string                `xml:"dtb,omitempty"`
 	ACPI         *DomainACPI           `xml:"acpi"`
 	BootDevices  []DomainBootDevice    `xml:"boot"`
@@ -2358,6 +2537,11 @@ type DomainResource struct {
 
 type DomainResourceFibreChannel struct {
 	AppID string `xml:"appid,attr"`
+}
+
+type DomainIOMMUFD struct {
+	Enabled string `xml:"enabled,attr"`
+	FDGroup string `xml:"fdgroup,attr,omitempty"`
 }
 
 type DomainVCPU struct {
@@ -2409,18 +2593,19 @@ type DomainCPUMaxPhysAddr struct {
 }
 
 type DomainCPU struct {
-	XMLName     xml.Name              `xml:"cpu"`
-	Match       string                `xml:"match,attr,omitempty"`
-	Mode        string                `xml:"mode,attr,omitempty"`
-	Check       string                `xml:"check,attr,omitempty"`
-	Migratable  string                `xml:"migratable,attr,omitempty"`
-	Model       *DomainCPUModel       `xml:"model"`
-	Vendor      string                `xml:"vendor,omitempty"`
-	Topology    *DomainCPUTopology    `xml:"topology"`
-	Cache       *DomainCPUCache       `xml:"cache"`
-	MaxPhysAddr *DomainCPUMaxPhysAddr `xml:"maxphysaddr"`
-	Features    []DomainCPUFeature    `xml:"feature"`
-	Numa        *DomainNuma           `xml:"numa"`
+	XMLName            xml.Name              `xml:"cpu"`
+	Match              string                `xml:"match,attr,omitempty"`
+	Mode               string                `xml:"mode,attr,omitempty"`
+	Check              string                `xml:"check,attr,omitempty"`
+	Migratable         string                `xml:"migratable,attr,omitempty"`
+	DeprecatedFeatures string                `xml:"deprecated_features,attr,omitempty"`
+	Model              *DomainCPUModel       `xml:"model"`
+	Vendor             string                `xml:"vendor,omitempty"`
+	Topology           *DomainCPUTopology    `xml:"topology"`
+	Cache              *DomainCPUCache       `xml:"cache"`
+	MaxPhysAddr        *DomainCPUMaxPhysAddr `xml:"maxphysaddr"`
+	Features           []DomainCPUFeature    `xml:"feature"`
+	Numa               *DomainNuma           `xml:"numa"`
 }
 
 type DomainNuma struct {
@@ -2539,6 +2724,12 @@ type DomainFeatureHyperVSTimer struct {
 	Direct *DomainFeatureState `xml:"direct"`
 }
 
+type DomainFeatureHyperVTLBFlush struct {
+	DomainFeatureState
+	Direct   *DomainFeatureState `xml:"direct"`
+	Extended *DomainFeatureState `xml:"extended"`
+}
+
 type DomainFeatureHyperV struct {
 	DomainFeature
 	Mode            string                        `xml:"mode,attr,omitempty"`
@@ -2553,10 +2744,12 @@ type DomainFeatureHyperV struct {
 	VendorId        *DomainFeatureHyperVVendorId  `xml:"vendor_id"`
 	Frequencies     *DomainFeatureState           `xml:"frequencies"`
 	ReEnlightenment *DomainFeatureState           `xml:"reenlightenment"`
-	TLBFlush        *DomainFeatureState           `xml:"tlbflush"`
+	TLBFlush        *DomainFeatureHyperVTLBFlush  `xml:"tlbflush"`
 	IPI             *DomainFeatureState           `xml:"ipi"`
 	EVMCS           *DomainFeatureState           `xml:"evmcs"`
 	AVIC            *DomainFeatureState           `xml:"avic"`
+	EMSRBitmap      *DomainFeatureState           `xml:"emsr_bitmap"`
+	XMMInput        *DomainFeatureState           `xml:"xmm_input"`
 }
 
 type DomainFeatureKVMDirtyRing struct {
@@ -2629,7 +2822,9 @@ type DomainFeatureCapability struct {
 
 type DomainLaunchSecurity struct {
 	SEV    *DomainLaunchSecuritySEV    `xml:"-"`
+	SEVSNP *DomainLaunchSecuritySEVSNP `xml:"-"`
 	S390PV *DomainLaunchSecurityS390PV `xml:"-"`
+	TDX    *DomainLaunchSecurityTDX    `xml:"-"`
 }
 
 type DomainLaunchSecuritySEV struct {
@@ -2641,7 +2836,32 @@ type DomainLaunchSecuritySEV struct {
 	Session         string `xml:"sesion"`
 }
 
+type DomainLaunchSecuritySEVSNP struct {
+	KernelHashes            string  `xml:"kernelHashes,attr,omitempty"`
+	AuthorKey               string  `xml:"authorKey,attr,omitempty"`
+	VCEK                    string  `xml:"vcek,attr,omitempty"`
+	CBitPos                 *uint   `xml:"cbitpos"`
+	ReducedPhysBits         *uint   `xml:"reducedPhysBits"`
+	Policy                  *uint64 `xml:"policy"`
+	GuestVisibleWorkarounds string  `xml:"guestVisibleWorkarounds,omitempty"`
+	IDBlock                 string  `xml:"idBlock,omitempty"`
+	IDAuth                  string  `xml:"idAuth,omitempty"`
+	HostData                string  `xml:"hostData,omitempty"`
+}
+
 type DomainLaunchSecurityS390PV struct {
+}
+
+type DomainLaunchSecurityTDX struct {
+	Policy                 *uint                       `xml:"policy"`
+	MrConfigId             string                      `xml:"mrConfigId,omitempty"`
+	MrOwner                string                      `xml:"mrOwner,omitempty"`
+	MrOwnerConfig          string                      `xml:"mrOwnerConfig,omitempty"`
+	QuoteGenerationService *DomainLaunchSecurityTDXQGS `xml:"quoteGenerationService"`
+}
+
+type DomainLaunchSecurityTDXQGS struct {
+	Path string `xml:"path,attr,omitempty"`
 }
 
 type DomainFeatureCapabilities struct {
@@ -2705,34 +2925,42 @@ type DomainFeatureAsyncTeardown struct {
 	Enabled string `xml:"enabled,attr,omitempty"`
 }
 
+type DomainFeatureAIA struct {
+	Value string `xml:"value,attr"`
+}
+
 type DomainFeatureList struct {
-	PAE           *DomainFeature              `xml:"pae"`
-	ACPI          *DomainFeature              `xml:"acpi"`
-	APIC          *DomainFeatureAPIC          `xml:"apic"`
-	HAP           *DomainFeatureState         `xml:"hap"`
-	Viridian      *DomainFeature              `xml:"viridian"`
-	PrivNet       *DomainFeature              `xml:"privnet"`
-	HyperV        *DomainFeatureHyperV        `xml:"hyperv"`
-	KVM           *DomainFeatureKVM           `xml:"kvm"`
-	Xen           *DomainFeatureXen           `xml:"xen"`
-	PVSpinlock    *DomainFeatureState         `xml:"pvspinlock"`
-	PMU           *DomainFeatureState         `xml:"pmu"`
-	VMPort        *DomainFeatureState         `xml:"vmport"`
-	GIC           *DomainFeatureGIC           `xml:"gic"`
-	SMM           *DomainFeatureSMM           `xml:"smm"`
-	IOAPIC        *DomainFeatureIOAPIC        `xml:"ioapic"`
-	HPT           *DomainFeatureHPT           `xml:"hpt"`
-	HTM           *DomainFeatureState         `xml:"htm"`
-	NestedHV      *DomainFeatureState         `xml:"nested-hv"`
-	Capabilities  *DomainFeatureCapabilities  `xml:"capabilities"`
-	VMCoreInfo    *DomainFeatureState         `xml:"vmcoreinfo"`
-	MSRS          *DomainFeatureMSRS          `xml:"msrs"`
-	CCFAssist     *DomainFeatureState         `xml:"ccf-assist"`
-	CFPC          *DomainFeatureCFPC          `xml:"cfpc"`
-	SBBC          *DomainFeatureSBBC          `xml:"sbbc"`
-	IBS           *DomainFeatureIBS           `xml:"ibs"`
-	TCG           *DomainFeatureTCG           `xml:"tcg"`
-	AsyncTeardown *DomainFeatureAsyncTeardown `xml:"async-teardown"`
+	PAE            *DomainFeature              `xml:"pae"`
+	ACPI           *DomainFeature              `xml:"acpi"`
+	APIC           *DomainFeatureAPIC          `xml:"apic"`
+	HAP            *DomainFeatureState         `xml:"hap"`
+	Viridian       *DomainFeature              `xml:"viridian"`
+	PrivNet        *DomainFeature              `xml:"privnet"`
+	HyperV         *DomainFeatureHyperV        `xml:"hyperv"`
+	KVM            *DomainFeatureKVM           `xml:"kvm"`
+	Xen            *DomainFeatureXen           `xml:"xen"`
+	PVSpinlock     *DomainFeatureState         `xml:"pvspinlock"`
+	PMU            *DomainFeatureState         `xml:"pmu"`
+	VMPort         *DomainFeatureState         `xml:"vmport"`
+	GIC            *DomainFeatureGIC           `xml:"gic"`
+	SMM            *DomainFeatureSMM           `xml:"smm"`
+	IOAPIC         *DomainFeatureIOAPIC        `xml:"ioapic"`
+	HPT            *DomainFeatureHPT           `xml:"hpt"`
+	HTM            *DomainFeatureState         `xml:"htm"`
+	NestedHV       *DomainFeatureState         `xml:"nested-hv"`
+	Capabilities   *DomainFeatureCapabilities  `xml:"capabilities"`
+	VMCoreInfo     *DomainFeatureState         `xml:"vmcoreinfo"`
+	MSRS           *DomainFeatureMSRS          `xml:"msrs"`
+	CCFAssist      *DomainFeatureState         `xml:"ccf-assist"`
+	CFPC           *DomainFeatureCFPC          `xml:"cfpc"`
+	SBBC           *DomainFeatureSBBC          `xml:"sbbc"`
+	IBS            *DomainFeatureIBS           `xml:"ibs"`
+	TCG            *DomainFeatureTCG           `xml:"tcg"`
+	AsyncTeardown  *DomainFeatureAsyncTeardown `xml:"async-teardown"`
+	RAS            *DomainFeatureState         `xml:"ras"`
+	PS2            *DomainFeatureState         `xml:"ps2"`
+	AIA            *DomainFeatureAIA           `xml:"aia"`
+	Virtualization *DomainFeature              `xml:"virtualization"`
 }
 
 type DomainCPUTuneShares struct {
@@ -2799,7 +3027,7 @@ type DomainCPUCacheTuneMonitor struct {
 }
 
 type DomainCPUMemoryTune struct {
-	VCPUs   string                       `xml:"vcpus,attr"`
+	VCPUs   string                       `xml:"vcpus,attr,omitempty"`
 	Nodes   []DomainCPUMemoryTuneNode    `xml:"node"`
 	Monitor []DomainCPUMemoryTuneMonitor `xml:"monitor"`
 }
@@ -2812,6 +3040,16 @@ type DomainCPUMemoryTuneNode struct {
 type DomainCPUMemoryTuneMonitor struct {
 	Level uint   `xml:"level,attr,omitempty"`
 	VCPUs string `xml:"vcpus,attr,omitempty"`
+}
+
+type DomainCPUEnergyTuneMonitor struct {
+	VCPUs string `xml:"vcpus,attr,omitempty"`
+}
+
+type DomainCPUEnergyTune struct {
+	VCPUs   string                       `xml:"vcpus,attr,omitempty"`
+	ID      string                       `xml:"id,attr,omitempty"`
+	Monitor []DomainCPUEnergyTuneMonitor `xml:"monitor"`
 }
 
 type DomainCPUTune struct {
@@ -2832,6 +3070,7 @@ type DomainCPUTune struct {
 	IOThreadSched  []DomainCPUTuneIOThreadSched `xml:"iothreadsched"`
 	CacheTune      []DomainCPUCacheTune         `xml:"cachetune"`
 	MemoryTune     []DomainCPUMemoryTune        `xml:"memorytune"`
+	EnergyTune     []DomainCPUEnergyTune        `xml:"energytune"`
 }
 
 type DomainQEMUCommandlineArg struct {
@@ -2983,6 +3222,7 @@ type DomainIOThreadPoll struct {
 	Max    *uint `xml:"max,attr"`
 	Grow   *uint `xml:"grow,attr"`
 	Shrink *uint `xml:"shrink,attr"`
+	Weight *uint `xml:"weight,attr"`
 }
 
 type DomainIOThread struct {
@@ -3051,6 +3291,12 @@ type DomainGenID struct {
 	Value string `xml:",chardata"`
 }
 
+type DomainThrottleGroups struct {
+	ThrottleGroups []ThrottleGroup `xml:"throttlegroup"`
+}
+
+type ThrottleGroup DomainDiskIOTune
+
 // NB, try to keep the order of fields in this struct
 // matching the order of XML elements that libvirt
 // will generate when dumping XML.
@@ -3060,6 +3306,7 @@ type Domain struct {
 	ID              *int                   `xml:"id,attr"`
 	Name            string                 `xml:"name,omitempty"`
 	UUID            string                 `xml:"uuid,omitempty"`
+	HWUUID          string                 `xml:"hwuuid,omitempty"`
 	GenID           *DomainGenID           `xml:"genid"`
 	Title           string                 `xml:"title,omitempty"`
 	Description     string                 `xml:"description,omitempty"`
@@ -3077,18 +3324,21 @@ type Domain struct {
 	DefaultIOThread *DomainDefaultIOThread `xml:"defaultiothread"`
 	CPUTune         *DomainCPUTune         `xml:"cputune"`
 	NUMATune        *DomainNUMATune        `xml:"numatune"`
+	IOMMUFD         *DomainIOMMUFD         `xml:"iommufd"`
 	Resource        *DomainResource        `xml:"resource"`
 	SysInfo         []DomainSysInfo        `xml:"sysinfo"`
 	Bootloader      string                 `xml:"bootloader,omitempty"`
 	BootloaderArgs  string                 `xml:"bootloader_args,omitempty"`
 	OS              *DomainOS              `xml:"os"`
 	IDMap           *DomainIDMap           `xml:"idmap"`
+	ThrottleGroups  *DomainThrottleGroups  `xml:"throttlegroups"`
 	Features        *DomainFeatureList     `xml:"features"`
 	CPU             *DomainCPU             `xml:"cpu"`
 	Clock           *DomainClock           `xml:"clock"`
 	OnPoweroff      string                 `xml:"on_poweroff,omitempty"`
 	OnReboot        string                 `xml:"on_reboot,omitempty"`
 	OnCrash         string                 `xml:"on_crash,omitempty"`
+	OnLockFailure   string                 `xml:"on_lockfailure,omitempty"`
 	PM              *DomainPM              `xml:"pm"`
 	Perf            *DomainPerf            `xml:"perf"`
 	Devices         *DomainDeviceList      `xml:"devices"`
@@ -3141,15 +3391,31 @@ type domainControllerXenBus struct {
 	domainController
 }
 
+type domainControllerNVME struct {
+	DomainControllerNVME
+	domainController
+}
+
 func (a *DomainControllerPCITarget) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 	marshalUintAttr(&start, "chassisNr", a.ChassisNr, "%d")
 	marshalUintAttr(&start, "chassis", a.Chassis, "%d")
 	marshalUintAttr(&start, "port", a.Port, "%d")
 	marshalUintAttr(&start, "busNr", a.BusNr, "%d")
 	marshalUintAttr(&start, "index", a.Index, "%d")
+	marshalUint64Attr(&start, "memReserve", a.MemReserve, "%d")
 	if a.Hotplug != "" {
 		start.Attr = append(start.Attr, xml.Attr{
 			xml.Name{Local: "hotplug"}, a.Hotplug,
+		})
+	}
+	if a.Speed != "" {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "speed"}, a.Speed,
+		})
+	}
+	if a.Width != "" {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "width"}, a.Width,
 		})
 	}
 	e.EncodeToken(start)
@@ -3187,8 +3453,16 @@ func (a *DomainControllerPCITarget) UnmarshalXML(d *xml.Decoder, start xml.Start
 			if err := unmarshalUintAttr(attr.Value, &a.Index, 10); err != nil {
 				return err
 			}
+		} else if attr.Name.Local == "memReserve" {
+			if err := unmarshalUint64Attr(attr.Value, &a.MemReserve, 10); err != nil {
+				return err
+			}
 		} else if attr.Name.Local == "hotplug" {
 			a.Hotplug = attr.Value
+		} else if attr.Name.Local == "speed" {
+			a.Speed = attr.Value
+		} else if attr.Name.Local == "width" {
+			a.Width = attr.Value
 		}
 	}
 	for {
@@ -3252,6 +3526,13 @@ func (a *DomainController) MarshalXML(e *xml.Encoder, start xml.StartElement) er
 			xenbus.DomainControllerXenBus = *a.XenBus
 		}
 		return e.EncodeElement(xenbus, start)
+	} else if a.Type == "nvme" {
+		nvme := domainControllerNVME{}
+		nvme.domainController = domainController(*a)
+		if a.NVME != nil {
+			nvme.DomainControllerNVME = *a.NVME
+		}
+		return e.EncodeElement(nvme, start)
 	} else {
 		gen := domainController(*a)
 		return e.EncodeElement(gen, start)
@@ -3307,6 +3588,15 @@ func (a *DomainController) UnmarshalXML(d *xml.Decoder, start xml.StartElement) 
 		}
 		*a = DomainController(xenbus.domainController)
 		a.XenBus = &xenbus.DomainControllerXenBus
+		return nil
+	} else if typ == "nvme" {
+		var nvme domainControllerNVME
+		err := d.DecodeElement(&nvme, &start)
+		if err != nil {
+			return err
+		}
+		*a = DomainController(nvme.domainController)
+		a.NVME = &nvme.DomainControllerNVME
 		return nil
 	} else {
 		var gen domainController
@@ -3437,6 +3727,11 @@ type domainDiskSourceVHostVDPA struct {
 	domainDiskSource
 }
 
+type domainDiskSourceCtl struct {
+	DomainDiskSourceCtl
+	domainDiskSource
+}
+
 func (a *DomainDiskSource) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 	if a.File != nil {
 		if a.StartupPolicy == "" && a.Encryption == nil && a.File.File == "" {
@@ -3490,6 +3785,11 @@ func (a *DomainDiskSource) MarshalXML(e *xml.Encoder, start xml.StartElement) er
 	} else if a.VHostVDPA != nil {
 		vhost := domainDiskSourceVHostVDPA{
 			*a.VHostVDPA, domainDiskSource(*a),
+		}
+		return e.EncodeElement(&vhost, start)
+	} else if a.Ctl != nil {
+		vhost := domainDiskSourceCtl{
+			*a.Ctl, domainDiskSource(*a),
 		}
 		return e.EncodeElement(&vhost, start)
 	}
@@ -3584,6 +3884,16 @@ func (a *DomainDiskSource) UnmarshalXML(d *xml.Decoder, start xml.StartElement) 
 		}
 		*a = DomainDiskSource(vhost.domainDiskSource)
 		a.VHostVDPA = &vhost.DomainDiskSourceVHostVDPA
+	} else if a.Ctl != nil {
+		vhost := domainDiskSourceCtl{
+			*a.Ctl, domainDiskSource(*a),
+		}
+		err := d.DecodeElement(&vhost, &start)
+		if err != nil {
+			return err
+		}
+		*a = DomainDiskSource(vhost.domainDiskSource)
+		a.Ctl = &vhost.DomainDiskSourceCtl
 	}
 	return nil
 }
@@ -3621,6 +3931,10 @@ func (a *DomainDiskBackingStore) MarshalXML(e *xml.Encoder, start xml.StartEleme
 			start.Attr = append(start.Attr, xml.Attr{
 				xml.Name{Local: "type"}, "vhostvdpa",
 			})
+		} else if a.Source.Ctl != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "ctl",
+			})
 		}
 	}
 	disk := domainDiskBackingStore(*a)
@@ -3647,6 +3961,8 @@ func (a *DomainDiskBackingStore) UnmarshalXML(d *xml.Decoder, start xml.StartEle
 		a.Source.VHostUser = &DomainDiskSourceVHostUser{}
 	} else if typ == "vhostvdpa" {
 		a.Source.VHostVDPA = &DomainDiskSourceVHostVDPA{}
+	} else if typ == "ctl" {
+		a.Source.Ctl = &DomainDiskSourceCtl{}
 	}
 	disk := domainDiskBackingStore(*a)
 	err := d.DecodeElement(&disk, &start)
@@ -3654,6 +3970,84 @@ func (a *DomainDiskBackingStore) UnmarshalXML(d *xml.Decoder, start xml.StartEle
 		return err
 	}
 	*a = DomainDiskBackingStore(disk)
+	if !ok && a.Source.File.File == "" {
+		a.Source.File = nil
+	}
+	return nil
+}
+
+type domainDiskDataStore DomainDiskDataStore
+
+func (a *DomainDiskDataStore) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	start.Name.Local = "dataStore"
+	if a.Source != nil {
+		if a.Source.File != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "file",
+			})
+		} else if a.Source.Block != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "block",
+			})
+		} else if a.Source.Dir != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "dir",
+			})
+		} else if a.Source.Network != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "network",
+			})
+		} else if a.Source.Volume != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "volume",
+			})
+		} else if a.Source.VHostUser != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "vhostuser",
+			})
+		} else if a.Source.VHostVDPA != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "vhostvdpa",
+			})
+		} else if a.Source.Ctl != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "ctl",
+			})
+		}
+	}
+	disk := domainDiskDataStore(*a)
+	return e.EncodeElement(disk, start)
+}
+
+func (a *DomainDiskDataStore) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	typ, ok := getAttr(start.Attr, "type")
+	if !ok {
+		typ = "file"
+	}
+	a.Source = &DomainDiskSource{}
+	if typ == "file" {
+		a.Source.File = &DomainDiskSourceFile{}
+	} else if typ == "block" {
+		a.Source.Block = &DomainDiskSourceBlock{}
+	} else if typ == "network" {
+		a.Source.Network = &DomainDiskSourceNetwork{}
+	} else if typ == "dir" {
+		a.Source.Dir = &DomainDiskSourceDir{}
+	} else if typ == "volume" {
+		a.Source.Volume = &DomainDiskSourceVolume{}
+	} else if typ == "vhostuser" {
+		a.Source.VHostUser = &DomainDiskSourceVHostUser{}
+	} else if typ == "vhostvdpa" {
+		a.Source.VHostVDPA = &DomainDiskSourceVHostVDPA{}
+	} else if typ == "ctl" {
+		a.Source.Ctl = &DomainDiskSourceCtl{}
+	}
+	disk := domainDiskDataStore(*a)
+	err := d.DecodeElement(&disk, &start)
+	if err != nil {
+		return err
+	}
+	*a = DomainDiskDataStore(disk)
 	if !ok && a.Source.File.File == "" {
 		a.Source.File = nil
 	}
@@ -3703,6 +4097,10 @@ func (a *DomainDiskMirror) MarshalXML(e *xml.Encoder, start xml.StartElement) er
 			start.Attr = append(start.Attr, xml.Attr{
 				xml.Name{Local: "type"}, "vhostvdpa",
 			})
+		} else if a.Source.Ctl != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "ctl",
+			})
 		}
 	}
 	disk := domainDiskMirror(*a)
@@ -3729,6 +4127,8 @@ func (a *DomainDiskMirror) UnmarshalXML(d *xml.Decoder, start xml.StartElement) 
 		a.Source.VHostUser = &DomainDiskSourceVHostUser{}
 	} else if typ == "vhostvdpa" {
 		a.Source.VHostVDPA = &DomainDiskSourceVHostVDPA{}
+	} else if typ == "ctl" {
+		a.Source.Ctl = &DomainDiskSourceCtl{}
 	}
 	disk := domainDiskMirror(*a)
 	err := d.DecodeElement(&disk, &start)
@@ -3794,6 +4194,10 @@ func (a *DomainDisk) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 			start.Attr = append(start.Attr, xml.Attr{
 				xml.Name{Local: "type"}, "vhostvdpa",
 			})
+		} else if a.Source.Ctl != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "ctl",
+			})
 		}
 	}
 	disk := domainDisk(*a)
@@ -3822,6 +4226,8 @@ func (a *DomainDisk) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error 
 		a.Source.VHostUser = &DomainDiskSourceVHostUser{}
 	} else if typ == "vhostvdpa" {
 		a.Source.VHostVDPA = &DomainDiskSourceVHostVDPA{}
+	} else if typ == "ctl" {
+		a.Source.Ctl = &DomainDiskSourceCtl{}
 	}
 	disk := domainDisk(*a)
 	err := d.DecodeElement(&disk, &start)
@@ -4184,7 +4590,10 @@ func (a *DomainInterfaceSourceHostdev) UnmarshalXML(d *xml.Decoder, start xml.St
 				} else if typ == "usb" {
 					a.USB = &DomainHostdevSubsysUSBSource{
 						"",
+						"",
 						&DomainAddressUSB{},
+						&DomainHostDevProductVendorID{},
+						&DomainHostDevProductVendorID{},
 					}
 					err := d.DecodeElement(a.USB, &tok)
 					if err != nil {
@@ -4195,6 +4604,43 @@ func (a *DomainInterfaceSourceHostdev) UnmarshalXML(d *xml.Decoder, start xml.St
 		}
 	}
 	d.Skip()
+	return nil
+}
+
+func (a *DomainInterfaceSourceVHostUser) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	if a.Chardev != nil {
+		typ := getChardevSourceType(a.Chardev)
+		if typ != "" {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, typ,
+			})
+		}
+		return e.EncodeElement(a.Chardev, start)
+	} else if a.Dev != "" {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "dev"}, a.Dev,
+		})
+		e.EncodeToken(start)
+		e.EncodeToken(start.End())
+		e.Flush()
+	}
+	return nil
+}
+
+func (a *DomainInterfaceSourceVHostUser) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	dev, ok := getAttr(start.Attr, "dev")
+	if ok {
+		a.Dev = dev
+		d.Skip()
+		return nil
+	} else {
+		typ, ok := getAttr(start.Attr, "type")
+		if !ok {
+			typ = "unix"
+		}
+		a.Chardev = createChardevSource(typ)
+		d.DecodeElement(a.Chardev, &start)
+	}
 	return nil
 }
 
@@ -4211,12 +4657,6 @@ func (a *DomainInterfaceSource) MarshalXML(e *xml.Encoder, start xml.StartElemen
 		}
 		return nil
 	} else if a.VHostUser != nil {
-		typ := getChardevSourceType(a.VHostUser)
-		if typ != "" {
-			start.Attr = append(start.Attr, xml.Attr{
-				xml.Name{Local: "type"}, typ,
-			})
-		}
 		return e.EncodeElement(a.VHostUser, start)
 	} else if a.Server != nil {
 		return e.EncodeElement(a.Server, start)
@@ -4252,11 +4692,6 @@ func (a *DomainInterfaceSource) UnmarshalXML(d *xml.Decoder, start xml.StartElem
 	} else if a.Ethernet != nil {
 		return d.DecodeElement(a.Ethernet, &start)
 	} else if a.VHostUser != nil {
-		typ, ok := getAttr(start.Attr, "type")
-		if !ok {
-			typ = "pty"
-		}
-		a.VHostUser = createChardevSource(typ)
 		return d.DecodeElement(a.VHostUser, &start)
 	} else if a.Server != nil {
 		return d.DecodeElement(a.Server, &start)
@@ -4368,7 +4803,7 @@ func (a *DomainInterface) UnmarshalXML(d *xml.Decoder, start xml.StartElement) e
 	} else if typ == "ethernet" {
 		a.Source.Ethernet = &DomainInterfaceSourceEthernet{}
 	} else if typ == "vhostuser" {
-		a.Source.VHostUser = &DomainChardevSource{}
+		a.Source.VHostUser = &DomainInterfaceSourceVHostUser{}
 	} else if typ == "server" {
 		a.Source.Server = &DomainInterfaceSourceServer{}
 	} else if typ == "client" {
@@ -4553,6 +4988,51 @@ func (a *DomainTPMBackend) UnmarshalXML(d *xml.Decoder, start xml.StartElement) 
 	} else if typ == "external" {
 		a.External = &DomainTPMBackendExternal{}
 		err := d.DecodeElement(a.External, &start)
+		if err != nil {
+			return err
+		}
+	} else {
+		d.Skip()
+	}
+	return nil
+}
+
+func (a *DomainTPMBackendSource) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	start.Name.Local = "source"
+	if a.File != nil {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "type"}, "file",
+		})
+		err := e.EncodeElement(a.File, start)
+		if err != nil {
+			return err
+		}
+	} else if a.Dir != nil {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "type"}, "dir",
+		})
+		err := e.EncodeElement(a.Dir, start)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *DomainTPMBackendSource) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	typ, ok := getAttr(start.Attr, "type")
+	if !ok {
+		return fmt.Errorf("Missing TPM source type")
+	}
+	if typ == "file" {
+		a.File = &DomainTPMBackendSourceFile{}
+		err := d.DecodeElement(a.File, &start)
+		if err != nil {
+			return err
+		}
+	} else if typ == "dir" {
+		a.Dir = &DomainTPMBackendSourceDir{}
+		err := d.DecodeElement(a.Dir, &start)
 		if err != nil {
 			return err
 		}
@@ -4749,7 +5229,9 @@ func (a *DomainChardevSource) MarshalXML(e *xml.Encoder, start xml.StartElement)
 	} else if a.SpicePort != nil {
 		return e.EncodeElement(a.SpicePort, start)
 	} else if a.NMDM != nil {
-		return e.EncodeElement(a.NMDM, start)
+		if a.NMDM.Master != "" && a.NMDM.Slave != "" {
+			return e.EncodeElement(a.NMDM, start)
+		}
 	} else if a.QEMUVDAgent != nil {
 		return e.EncodeElement(a.QEMUVDAgent, start)
 	} else if a.DBus != nil {
@@ -6578,19 +7060,23 @@ func (a *DomainLaunchSecuritySEV) MarshalXML(e *xml.Encoder, start xml.StartElem
 		e.EncodeToken(policy.End())
 	}
 
-	dhcert := xml.StartElement{
-		Name: xml.Name{Local: "dhCert"},
+	if a.DHCert != "" {
+		dhcert := xml.StartElement{
+			Name: xml.Name{Local: "dhCert"},
+		}
+		e.EncodeToken(dhcert)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.DHCert)))
+		e.EncodeToken(dhcert.End())
 	}
-	e.EncodeToken(dhcert)
-	e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.DHCert)))
-	e.EncodeToken(dhcert.End())
 
-	session := xml.StartElement{
-		Name: xml.Name{Local: "session"},
+	if a.Session != "" {
+		session := xml.StartElement{
+			Name: xml.Name{Local: "session"},
+		}
+		e.EncodeToken(session)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.Session)))
+		e.EncodeToken(session.End())
 	}
-	e.EncodeToken(session)
-	e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.Session)))
-	e.EncodeToken(session.End())
 
 	e.EncodeToken(start.End())
 
@@ -6672,6 +7158,308 @@ func (a *DomainLaunchSecuritySEV) UnmarshalXML(d *xml.Decoder, start xml.StartEl
 	return nil
 }
 
+func (a *DomainLaunchSecuritySEVSNP) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+
+	if a.KernelHashes != "" {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "kernelHashes"}, a.KernelHashes,
+		})
+	}
+
+	if a.AuthorKey != "" {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "authorKey"}, a.AuthorKey,
+		})
+	}
+
+	if a.VCEK != "" {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "vcek"}, a.VCEK,
+		})
+	}
+
+	e.EncodeToken(start)
+
+	if a.CBitPos != nil {
+		cbitpos := xml.StartElement{
+			Name: xml.Name{Local: "cbitpos"},
+		}
+		e.EncodeToken(cbitpos)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("%d", *a.CBitPos)))
+		e.EncodeToken(cbitpos.End())
+	}
+
+	if a.ReducedPhysBits != nil {
+		reducedPhysBits := xml.StartElement{
+			Name: xml.Name{Local: "reducedPhysBits"},
+		}
+		e.EncodeToken(reducedPhysBits)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("%d", *a.ReducedPhysBits)))
+		e.EncodeToken(reducedPhysBits.End())
+	}
+
+	if a.Policy != nil {
+		policy := xml.StartElement{
+			Name: xml.Name{Local: "policy"},
+		}
+		e.EncodeToken(policy)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("0x%08x", *a.Policy)))
+		e.EncodeToken(policy.End())
+	}
+
+	if a.GuestVisibleWorkarounds != "" {
+		gvwo := xml.StartElement{
+			Name: xml.Name{Local: "guestVisibleWorkarounds"},
+		}
+		e.EncodeToken(gvwo)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.GuestVisibleWorkarounds)))
+		e.EncodeToken(gvwo.End())
+	}
+
+	if a.IDBlock != "" {
+		idBlock := xml.StartElement{
+			Name: xml.Name{Local: "idBlock"},
+		}
+		e.EncodeToken(idBlock)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.IDBlock)))
+		e.EncodeToken(idBlock.End())
+	}
+
+	if a.IDAuth != "" {
+		idAuth := xml.StartElement{
+			Name: xml.Name{Local: "idAuth"},
+		}
+		e.EncodeToken(idAuth)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.IDAuth)))
+		e.EncodeToken(idAuth.End())
+	}
+
+	if a.HostData != "" {
+		hostData := xml.StartElement{
+			Name: xml.Name{Local: "hostData"},
+		}
+		e.EncodeToken(hostData)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.HostData)))
+		e.EncodeToken(hostData.End())
+	}
+
+	e.EncodeToken(start.End())
+
+	return nil
+}
+
+func (a *DomainLaunchSecuritySEVSNP) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	for _, attr := range start.Attr {
+		if attr.Name.Local == "kernelHashes" {
+			a.KernelHashes = attr.Value
+		} else if attr.Name.Local == "authorKey" {
+			a.AuthorKey = attr.Value
+		} else if attr.Name.Local == "vcek" {
+			a.VCEK = attr.Value
+		}
+	}
+
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+
+		switch tok := tok.(type) {
+		case xml.StartElement:
+			if tok.Name.Local == "policy" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					if err := unmarshalUint64Attr(string(data), &a.Policy, 16); err != nil {
+						return err
+					}
+				}
+			} else if tok.Name.Local == "cbitpos" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					if err := unmarshalUintAttr(string(data), &a.CBitPos, 10); err != nil {
+						return err
+					}
+				}
+			} else if tok.Name.Local == "reducedPhysBits" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					if err := unmarshalUintAttr(string(data), &a.ReducedPhysBits, 10); err != nil {
+						return err
+					}
+				}
+			} else if tok.Name.Local == "guestVisibleWorkarounds" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					a.GuestVisibleWorkarounds = string(data)
+				}
+			} else if tok.Name.Local == "idBlock" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					a.IDBlock = string(data)
+				}
+			} else if tok.Name.Local == "idAuth" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					a.IDAuth = string(data)
+				}
+			} else if tok.Name.Local == "hostData" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					a.HostData = string(data)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (a *DomainLaunchSecurityTDX) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+
+	e.EncodeToken(start)
+
+	if a.Policy != nil {
+		policy := xml.StartElement{
+			Name: xml.Name{Local: "policy"},
+		}
+		e.EncodeToken(policy)
+		e.EncodeToken(xml.CharData(fmt.Sprintf("0x%08x", *a.Policy)))
+		e.EncodeToken(policy.End())
+	}
+
+	mrConfigId := xml.StartElement{
+		Name: xml.Name{Local: "mrConfigId"},
+	}
+	e.EncodeToken(mrConfigId)
+	e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.MrConfigId)))
+	e.EncodeToken(mrConfigId.End())
+
+	mrOwner := xml.StartElement{
+		Name: xml.Name{Local: "mrOwner"},
+	}
+	e.EncodeToken(mrOwner)
+	e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.MrOwner)))
+	e.EncodeToken(mrOwner.End())
+
+	mrOwnerConfig := xml.StartElement{
+		Name: xml.Name{Local: "mrOwnerConfig"},
+	}
+	e.EncodeToken(mrOwnerConfig)
+	e.EncodeToken(xml.CharData(fmt.Sprintf("%s", a.MrOwnerConfig)))
+	e.EncodeToken(mrOwnerConfig.End())
+
+	if a.QuoteGenerationService != nil {
+		qgs := xml.StartElement{
+			Name: xml.Name{Local: "quoteGenerationService"},
+		}
+		if a.QuoteGenerationService.Path != "" {
+			qgs.Attr = append(qgs.Attr, xml.Attr{
+				xml.Name{Local: "path"}, a.QuoteGenerationService.Path,
+			})
+		}
+
+		e.EncodeToken(qgs)
+		e.EncodeToken(qgs.End())
+	}
+
+	e.EncodeToken(start.End())
+
+	return nil
+}
+
+func (a *DomainLaunchSecurityTDX) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+
+		switch tok := tok.(type) {
+		case xml.StartElement:
+			if tok.Name.Local == "policy" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					if err := unmarshalUintAttr(string(data), &a.Policy, 16); err != nil {
+						return err
+					}
+				}
+			} else if tok.Name.Local == "mrConfigId" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					a.MrConfigId = string(data)
+				}
+			} else if tok.Name.Local == "mrOwner" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					a.MrOwner = string(data)
+				}
+			} else if tok.Name.Local == "mrOwnerConfig" {
+				data, err := d.Token()
+				if err != nil {
+					return err
+				}
+				switch data := data.(type) {
+				case xml.CharData:
+					a.MrOwnerConfig = string(data)
+				}
+			} else if tok.Name.Local == "quoteGenerationService" {
+				a.QuoteGenerationService = &DomainLaunchSecurityTDXQGS{}
+				err = d.DecodeElement(&a.QuoteGenerationService, &tok)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (a *DomainLaunchSecurity) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 
 	if a.SEV != nil {
@@ -6679,11 +7467,21 @@ func (a *DomainLaunchSecurity) MarshalXML(e *xml.Encoder, start xml.StartElement
 			xml.Name{Local: "type"}, "sev",
 		})
 		return e.EncodeElement(a.SEV, start)
+	} else if a.SEVSNP != nil {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "type"}, "sev-snp",
+		})
+		return e.EncodeElement(a.SEVSNP, start)
 	} else if a.S390PV != nil {
 		start.Attr = append(start.Attr, xml.Attr{
 			xml.Name{Local: "type"}, "s390-pv",
 		})
 		return e.EncodeElement(a.S390PV, start)
+	} else if a.TDX != nil {
+		start.Attr = append(start.Attr, xml.Attr{
+			xml.Name{Local: "type"}, "tdx",
+		})
+		return e.EncodeElement(a.TDX, start)
 	} else {
 		return nil
 	}
@@ -6706,9 +7504,15 @@ func (a *DomainLaunchSecurity) UnmarshalXML(d *xml.Decoder, start xml.StartEleme
 	if typ == "sev" {
 		a.SEV = &DomainLaunchSecuritySEV{}
 		return d.DecodeElement(a.SEV, &start)
+	} else if typ == "sev-snp" {
+		a.SEVSNP = &DomainLaunchSecuritySEVSNP{}
+		return d.DecodeElement(a.SEVSNP, &start)
 	} else if typ == "s390-pv" {
 		a.S390PV = &DomainLaunchSecurityS390PV{}
 		return d.DecodeElement(a.S390PV, &start)
+	} else if typ == "tdx" {
+		a.TDX = &DomainLaunchSecurityTDX{}
+		return d.DecodeElement(a.TDX, &start)
 	}
 
 	return nil
@@ -6821,6 +7625,10 @@ func (a *DomainNVRam) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 			start.Attr = append(start.Attr, xml.Attr{
 				xml.Name{Local: "type"}, "vhostvdpa",
 			})
+		} else if a.Source.Ctl != nil {
+			start.Attr = append(start.Attr, xml.Attr{
+				xml.Name{Local: "type"}, "ctl",
+			})
 		}
 	}
 	disk := domainNVRam(*a)
@@ -6848,6 +7656,8 @@ func (a *DomainNVRam) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error
 			a.Source.VHostUser = &DomainDiskSourceVHostUser{}
 		} else if typ == "vhostvdpa" {
 			a.Source.VHostVDPA = &DomainDiskSourceVHostVDPA{}
+		} else if typ == "ctl" {
+			a.Source.Ctl = &DomainDiskSourceCtl{}
 		}
 	}
 	disk := domainNVRam(*a)
@@ -6859,5 +7669,34 @@ func (a *DomainNVRam) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error
 		a.NVRam = ""
 	}
 	*a = DomainNVRam(disk)
+	return nil
+}
+
+type domainDeviceList DomainDeviceList
+
+func (a *DomainDeviceList) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	devs := domainDeviceList(*a)
+	if devs.IOMMU != nil {
+		if len(devs.IOMMUs) != 0 {
+			if !reflect.DeepEqual(*devs.IOMMU, devs.IOMMUs[0]) {
+				return fmt.Errorf("IOMMU field must match first element in IOMMUs list")
+			}
+		} else {
+			devs.IOMMUs = []DomainIOMMU{*devs.IOMMU}
+		}
+	}
+	return e.EncodeElement(devs, start)
+}
+
+func (a *DomainDeviceList) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	devs := domainDeviceList(*a)
+	err := d.DecodeElement(&devs, &start)
+	if err != nil {
+		return err
+	}
+	if len(devs.IOMMUs) > 0 {
+		devs.IOMMU = &devs.IOMMUs[0]
+	}
+	*a = DomainDeviceList(devs)
 	return nil
 }

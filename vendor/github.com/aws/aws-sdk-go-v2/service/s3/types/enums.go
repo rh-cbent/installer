@@ -138,6 +138,25 @@ func (BucketCannedACL) Values() []BucketCannedACL {
 	}
 }
 
+type BucketDefaultStorageClass string
+
+// Enum values for BucketDefaultStorageClass
+const (
+	BucketDefaultStorageClassStandard           BucketDefaultStorageClass = "STANDARD"
+	BucketDefaultStorageClassIntelligentTiering BucketDefaultStorageClass = "INTELLIGENT_TIERING"
+)
+
+// Values returns all known values for BucketDefaultStorageClass. Note that this
+// can be expanded in the future, and so it is only as up to date as the client.
+//
+// The ordering of this slice is not guaranteed to be stable across updates.
+func (BucketDefaultStorageClass) Values() []BucketDefaultStorageClass {
+	return []BucketDefaultStorageClass{
+		"STANDARD",
+		"INTELLIGENT_TIERING",
+	}
+}
+
 type BucketLocationConstraint string
 
 // Enum values for BucketLocationConstraint
@@ -506,6 +525,11 @@ const (
 	EventS3ObjectAnnotation                             Event = "s3:ObjectAnnotation:*"
 	EventS3ObjectAnnotationPut                          Event = "s3:ObjectAnnotation:Put"
 	EventS3ObjectAnnotationDelete                       Event = "s3:ObjectAnnotation:Delete"
+	EventS3ObjectRetentionPut                           Event = "s3:ObjectRetention:Put"
+	EventS3MultipartUpload                              Event = "s3:MultipartUpload:*"
+	EventS3MultipartUploadPartUploaded                  Event = "s3:MultipartUpload:PartUploaded"
+	EventS3MultipartUploadPartCopied                    Event = "s3:MultipartUpload:PartCopied"
+	EventS3MultipartUploadAborted                       Event = "s3:MultipartUpload:Aborted"
 )
 
 // Values returns all known values for Event. Note that this can be expanded in
@@ -544,6 +568,11 @@ func (Event) Values() []Event {
 		"s3:ObjectAnnotation:*",
 		"s3:ObjectAnnotation:Put",
 		"s3:ObjectAnnotation:Delete",
+		"s3:ObjectRetention:Put",
+		"s3:MultipartUpload:*",
+		"s3:MultipartUpload:PartUploaded",
+		"s3:MultipartUpload:PartCopied",
+		"s3:MultipartUpload:Aborted",
 	}
 }
 
@@ -784,22 +813,25 @@ type InventoryOptionalField string
 
 // Enum values for InventoryOptionalField
 const (
-	InventoryOptionalFieldSize                         InventoryOptionalField = "Size"
-	InventoryOptionalFieldLastModifiedDate             InventoryOptionalField = "LastModifiedDate"
-	InventoryOptionalFieldStorageClass                 InventoryOptionalField = "StorageClass"
-	InventoryOptionalFieldETag                         InventoryOptionalField = "ETag"
-	InventoryOptionalFieldIsMultipartUploaded          InventoryOptionalField = "IsMultipartUploaded"
-	InventoryOptionalFieldReplicationStatus            InventoryOptionalField = "ReplicationStatus"
-	InventoryOptionalFieldEncryptionStatus             InventoryOptionalField = "EncryptionStatus"
-	InventoryOptionalFieldObjectLockRetainUntilDate    InventoryOptionalField = "ObjectLockRetainUntilDate"
-	InventoryOptionalFieldObjectLockMode               InventoryOptionalField = "ObjectLockMode"
-	InventoryOptionalFieldObjectLockLegalHoldStatus    InventoryOptionalField = "ObjectLockLegalHoldStatus"
-	InventoryOptionalFieldIntelligentTieringAccessTier InventoryOptionalField = "IntelligentTieringAccessTier"
-	InventoryOptionalFieldBucketKeyStatus              InventoryOptionalField = "BucketKeyStatus"
-	InventoryOptionalFieldChecksumAlgorithm            InventoryOptionalField = "ChecksumAlgorithm"
-	InventoryOptionalFieldObjectAccessControlList      InventoryOptionalField = "ObjectAccessControlList"
-	InventoryOptionalFieldObjectOwner                  InventoryOptionalField = "ObjectOwner"
-	InventoryOptionalFieldLifecycleExpirationDate      InventoryOptionalField = "LifecycleExpirationDate"
+	InventoryOptionalFieldSize                            InventoryOptionalField = "Size"
+	InventoryOptionalFieldLastModifiedDate                InventoryOptionalField = "LastModifiedDate"
+	InventoryOptionalFieldStorageClass                    InventoryOptionalField = "StorageClass"
+	InventoryOptionalFieldETag                            InventoryOptionalField = "ETag"
+	InventoryOptionalFieldIsMultipartUploaded             InventoryOptionalField = "IsMultipartUploaded"
+	InventoryOptionalFieldReplicationStatus               InventoryOptionalField = "ReplicationStatus"
+	InventoryOptionalFieldEncryptionStatus                InventoryOptionalField = "EncryptionStatus"
+	InventoryOptionalFieldObjectLockRetainUntilDate       InventoryOptionalField = "ObjectLockRetainUntilDate"
+	InventoryOptionalFieldObjectLockMode                  InventoryOptionalField = "ObjectLockMode"
+	InventoryOptionalFieldObjectLockLegalHoldStatus       InventoryOptionalField = "ObjectLockLegalHoldStatus"
+	InventoryOptionalFieldObjectLockEventHoldStatus       InventoryOptionalField = "ObjectLockEventHoldStatus"
+	InventoryOptionalFieldObjectLockEventHoldDuration     InventoryOptionalField = "ObjectLockEventHoldDuration"
+	InventoryOptionalFieldIntelligentTieringAccessTier    InventoryOptionalField = "IntelligentTieringAccessTier"
+	InventoryOptionalFieldBucketKeyStatus                 InventoryOptionalField = "BucketKeyStatus"
+	InventoryOptionalFieldChecksumAlgorithm               InventoryOptionalField = "ChecksumAlgorithm"
+	InventoryOptionalFieldObjectAccessControlList         InventoryOptionalField = "ObjectAccessControlList"
+	InventoryOptionalFieldObjectOwner                     InventoryOptionalField = "ObjectOwner"
+	InventoryOptionalFieldLifecycleExpirationDate         InventoryOptionalField = "LifecycleExpirationDate"
+	InventoryOptionalFieldIntelligentTieringReferenceDate InventoryOptionalField = "IntelligentTieringReferenceDate"
 )
 
 // Values returns all known values for InventoryOptionalField. Note that this can
@@ -818,12 +850,15 @@ func (InventoryOptionalField) Values() []InventoryOptionalField {
 		"ObjectLockRetainUntilDate",
 		"ObjectLockMode",
 		"ObjectLockLegalHoldStatus",
+		"ObjectLockEventHoldStatus",
+		"ObjectLockEventHoldDuration",
 		"IntelligentTieringAccessTier",
 		"BucketKeyStatus",
 		"ChecksumAlgorithm",
 		"ObjectAccessControlList",
 		"ObjectOwner",
 		"LifecycleExpirationDate",
+		"IntelligentTieringReferenceDate",
 	}
 }
 
@@ -941,6 +976,25 @@ func (MFADeleteStatus) Values() []MFADeleteStatus {
 	}
 }
 
+type MultipartUploadStatus string
+
+// Enum values for MultipartUploadStatus
+const (
+	MultipartUploadStatusInProgress MultipartUploadStatus = "IN_PROGRESS"
+	MultipartUploadStatusCompleted  MultipartUploadStatus = "COMPLETED"
+)
+
+// Values returns all known values for MultipartUploadStatus. Note that this can
+// be expanded in the future, and so it is only as up to date as the client.
+//
+// The ordering of this slice is not guaranteed to be stable across updates.
+func (MultipartUploadStatus) Values() []MultipartUploadStatus {
+	return []MultipartUploadStatus{
+		"IN_PROGRESS",
+		"COMPLETED",
+	}
+}
+
 type ObjectAttributes string
 
 // Enum values for ObjectAttributes
@@ -1009,6 +1063,25 @@ const (
 func (ObjectLockEnabled) Values() []ObjectLockEnabled {
 	return []ObjectLockEnabled{
 		"Enabled",
+	}
+}
+
+type ObjectLockEventHold string
+
+// Enum values for ObjectLockEventHold
+const (
+	ObjectLockEventHoldOn  ObjectLockEventHold = "ON"
+	ObjectLockEventHoldOff ObjectLockEventHold = "OFF"
+)
+
+// Values returns all known values for ObjectLockEventHold. Note that this can be
+// expanded in the future, and so it is only as up to date as the client.
+//
+// The ordering of this slice is not guaranteed to be stable across updates.
+func (ObjectLockEventHold) Values() []ObjectLockEventHold {
+	return []ObjectLockEventHold{
+		"ON",
+		"OFF",
 	}
 }
 
@@ -1690,5 +1763,25 @@ func (Type) Values() []Type {
 		"CanonicalUser",
 		"AmazonCustomerByEmail",
 		"Group",
+	}
+}
+
+type UseSourceMultiRegionKeyStatus string
+
+// Enum values for UseSourceMultiRegionKeyStatus
+const (
+	UseSourceMultiRegionKeyStatusEnabled  UseSourceMultiRegionKeyStatus = "Enabled"
+	UseSourceMultiRegionKeyStatusDisabled UseSourceMultiRegionKeyStatus = "Disabled"
+)
+
+// Values returns all known values for UseSourceMultiRegionKeyStatus. Note that
+// this can be expanded in the future, and so it is only as up to date as the
+// client.
+//
+// The ordering of this slice is not guaranteed to be stable across updates.
+func (UseSourceMultiRegionKeyStatus) Values() []UseSourceMultiRegionKeyStatus {
+	return []UseSourceMultiRegionKeyStatus{
+		"Enabled",
+		"Disabled",
 	}
 }

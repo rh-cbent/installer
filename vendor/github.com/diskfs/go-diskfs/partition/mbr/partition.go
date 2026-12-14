@@ -8,12 +8,16 @@ import (
 	"io"
 
 	"github.com/diskfs/go-diskfs/backend"
+	"github.com/diskfs/go-diskfs/partition/part"
 )
+
+var _ part.Partition = &Partition{}
 
 // Partition represents the structure of a single partition on the disk
 // note that start and end cylinder, head, sector (CHS) are ignored, for the most part.
 // godiskfs works with disks that support [Logical Block Addressing (LBA)](https://en.wikipedia.org/wiki/Logical_block_addressing)
 type Partition struct {
+	Index         int
 	Bootable      bool
 	Type          Type   //
 	Start         uint32 // Start first absolute LBA sector for partition
@@ -59,6 +63,9 @@ func (p *Partition) Equal(p2 *Partition) bool {
 		p.Size == p2.Size
 }
 
+func (p *Partition) GetIndex() int {
+	return p.Index
+}
 func (p *Partition) GetSize() int64 {
 	_, lss := p.sectorSizes()
 	return int64(p.Size) * int64(lss)
@@ -89,9 +96,11 @@ func (p *Partition) toBytes() []byte {
 }
 
 // partitionFromBytes create a partition entry from 16 bytes
+// The index should start with 1. It is up to
+// the caller to convert from zero-based indexing to one-based partition numbering.
 //
 //nolint:unparam // this always receives logicalSectorSize=512, but since it can be different, we want to leave it as a param
-func partitionFromBytes(b []byte, logicalSectorSize, physicalSectorSize int) (*Partition, error) {
+func partitionFromBytes(index int, b []byte, logicalSectorSize, physicalSectorSize int) (*Partition, error) {
 	if len(b) != partitionEntrySize {
 		return nil, fmt.Errorf("data for partition was %d bytes instead of expected %d", len(b), partitionEntrySize)
 	}
@@ -106,6 +115,7 @@ func partitionFromBytes(b []byte, logicalSectorSize, physicalSectorSize int) (*P
 	}
 
 	return &Partition{
+		Index:              index,
 		Bootable:           bootable,
 		StartHead:          b[1],
 		StartSector:        b[2],
@@ -124,14 +134,14 @@ func partitionFromBytes(b []byte, logicalSectorSize, physicalSectorSize int) (*P
 // WriteContents fills the partition with the contents provided
 // reads from beginning of reader to exactly size of partition in bytes
 func (p *Partition) WriteContents(f backend.WritableFile, contents io.Reader) (uint64, error) {
-	pss, lss := p.sectorSizes()
+	pss, _ := p.sectorSizes()
 	total := uint64(0)
 
 	// chunks of physical sector size for efficient writing
 	b := make([]byte, pss)
 	// we start at the correct byte location
-	start := p.Start * uint32(lss)
-	size := p.Size * uint32(lss)
+	start := p.GetStart()
+	size := p.GetSize()
 
 	// loop in physical sector sizes
 	for {
@@ -145,7 +155,7 @@ func (p *Partition) WriteContents(f backend.WritableFile, contents io.Reader) (u
 		}
 		var written int
 		if read > 0 {
-			written, err = f.WriteAt(b[:read], int64(start)+int64(total))
+			written, err = f.WriteAt(b[:read], start+int64(total))
 			if err != nil {
 				return total, fmt.Errorf("error writing to file: %v", err)
 			}
@@ -159,7 +169,7 @@ func (p *Partition) WriteContents(f backend.WritableFile, contents io.Reader) (u
 	}
 	// did the total written equal the size of the partition?
 	if total != uint64(size) {
-		return total, fmt.Errorf("write %d bytes to partition but actual size is %d", total, size)
+		return total, part.NewIncompletePartitionWriteError(total, uint64(size))
 	}
 	return total, nil
 }
@@ -167,17 +177,17 @@ func (p *Partition) WriteContents(f backend.WritableFile, contents io.Reader) (u
 // readContents reads the contents of the partition into a writer
 // streams the entire partition to the writer
 func (p *Partition) ReadContents(f backend.File, out io.Writer) (int64, error) {
-	pss, lss := p.sectorSizes()
+	pss, _ := p.sectorSizes()
 	total := int64(0)
 	// chunks of physical sector size for efficient writing
 	b := make([]byte, pss)
 	// we start at the correct byte location
-	start := p.Start * uint32(lss)
-	size := p.Size * uint32(lss)
+	start := p.GetStart()
+	size := p.GetSize()
 
 	// loop in physical sector sizes
 	for {
-		read, err := f.ReadAt(b, int64(start)+total)
+		read, err := f.ReadAt(b, start+total)
 		if err != nil && err != io.EOF {
 			return total, fmt.Errorf("error reading from file: %v", err)
 		}
@@ -187,7 +197,7 @@ func (p *Partition) ReadContents(f backend.File, out io.Writer) (int64, error) {
 		// increment our total
 		total += int64(read)
 		// is this the end of the data?
-		if err == io.EOF || total >= int64(size) {
+		if err == io.EOF || total >= size {
 			break
 		}
 	}
@@ -211,4 +221,9 @@ func (p *Partition) sectorSizes() (physical, logical int) {
 // partition table UUID with the partition number as a suffix.
 func (p *Partition) UUID() string {
 	return p.partitionUUID
+}
+
+// Label returns the partition label. MBR partitions do not have labels, so an empty string is returned.
+func (p *Partition) Label() string {
+	return ""
 }

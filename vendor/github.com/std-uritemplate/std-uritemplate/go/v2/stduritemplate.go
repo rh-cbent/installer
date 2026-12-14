@@ -61,7 +61,34 @@ func getMaxChar(buffer *strings.Builder, col int) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("cannot parse max chars at col: %d", col)
 	}
+	if value[0] == '0' {
+		return 0, fmt.Errorf("invalid max chars at col: %d", col)
+	}
+	if maxChar < 1 || maxChar > 9999 {
+		return 0, fmt.Errorf("invalid max chars at col: %d", col)
+	}
 	return maxChar, nil
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')
+}
+
+func checkVarname(token string, col int) error {
+	if strings.HasPrefix(token, ".") || strings.HasSuffix(token, ".") {
+		return fmt.Errorf("invalid variable name at col: %d", col)
+	}
+	if strings.Contains(token, "..") {
+		return fmt.Errorf("invalid variable name at col: %d", col)
+	}
+	for i := 0; i < len(token); i++ {
+		if token[i] == '%' {
+			if i+2 >= len(token) || !isHexDigit(token[i+1]) || !isHexDigit(token[i+2]) {
+				return fmt.Errorf("invalid variable name at col: %d", col)
+			}
+		}
+	}
+	return nil
 }
 
 func getOperator(c rune, token *strings.Builder, col int) (Op, error) {
@@ -109,6 +136,9 @@ func expandImpl(str string, substitutions Substitutions) (string, error) {
 			firstToken = true
 		case '}':
 			if toToken {
+				if toMaxCharBuffer && maxCharBuffer.Len() == 0 {
+					return "", fmt.Errorf("after a prefix, the value is missing at col: %d", i)
+				}
 				maxChar, err := getMaxChar(maxCharBuffer, i)
 				if err != nil {
 					return "", err
@@ -131,6 +161,9 @@ func expandImpl(str string, substitutions Substitutions) (string, error) {
 			}
 		case ',':
 			if toToken {
+				if toMaxCharBuffer && maxCharBuffer.Len() == 0 {
+					return "", fmt.Errorf("after a prefix, the value is missing at col: %d", i)
+				}
 				maxChar, err := getMaxChar(maxCharBuffer, i)
 				if err != nil {
 					return "", err
@@ -180,7 +213,13 @@ func expandImpl(str string, substitutions Substitutions) (string, error) {
 					}
 				}
 			} else {
-				result.WriteRune(character)
+				if character > 0x7F {
+					for _, b := range []byte(string(character)) {
+						result.WriteString(fmt.Sprintf("%%%02X", b))
+					}
+				} else {
+					result.WriteRune(character)
+				}
 			}
 		}
 	}
@@ -240,69 +279,41 @@ func addValueElement(op Op, _, value string, result *strings.Builder, maxChar in
 	}
 }
 
-func isSurrogate(str string) bool {
-	_, width := utf8.DecodeRuneInString(str)
-	return width > 1
-}
-
-func isIprivate(cp rune) bool {
-	return 0xE000 <= cp && cp <= 0xF8FF
-}
-
-func isUcschar(cp rune) bool {
-	return (0xA0 <= cp && cp <= 0xD7FF) ||
-		(0xF900 <= cp && cp <= 0xFDCF) ||
-		(0xFDF0 <= cp && cp <= 0xFFEF)
+func isReserved(c rune) bool {
+	switch c {
+	case ':', '/', '?', '#', '[', ']', '@', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=':
+		return true
+	default:
+		return false
+	}
 }
 
 func addExpandedValue(prefix string, value string, result *strings.Builder, maxChar int, replaceReserved bool) {
+	runeCount := utf8.RuneCountInString(value)
 	max := maxChar
-	if maxChar == -1 || maxChar > len(value) {
-		max = len(value)
+	if maxChar == -1 || maxChar > runeCount {
+		max = runeCount
 	}
-	reservedBuffer := &strings.Builder{}
-	toReserved := false
 
 	if max > 0 && prefix != "" {
 		result.WriteString(prefix)
 	}
 
-	for i, character := range value {
-		if i >= max {
+	charCount := 0
+	for idx, character := range value {
+		if charCount >= max {
 			break
 		}
-
-		if character == '%' && !replaceReserved {
-			reservedBuffer.Reset()
-			toReserved = true
-		}
+		charCount++
 
 		toAppend := string(character)
-		if isSurrogate(toAppend) || replaceReserved || isUcschar(character) || isIprivate(character) {
+		if replaceReserved || !isReserved(character) {
 			toAppend = url.QueryEscape(toAppend)
 		}
 
-		if toReserved {
-			reservedBuffer.WriteString(toAppend)
-
-			if reservedBuffer.Len() == 3 {
-				encoded := true
-				reserved := reservedBuffer.String()
-				unescaped, err := url.QueryUnescape(reserved)
-				if err != nil {
-					encoded = (reserved == unescaped)
-				}
-
-				if encoded {
-					result.WriteString(reserved)
-				} else {
-					result.WriteString("%25")
-					// only if !replaceReserved
-					result.WriteString(reservedBuffer.String()[1:])
-				}
-				reservedBuffer.Reset()
-				toReserved = false
-			}
+		if character == '%' && !replaceReserved && charCount+2 <= max && isHexDigit(value[idx+1]) && isHexDigit(value[idx+2]) {
+			// the hex digits that follow are unreserved and get copied raw
+			result.WriteRune(character)
 		} else {
 			switch character {
 			case ' ':
@@ -314,25 +325,20 @@ func addExpandedValue(prefix string, value string, result *strings.Builder, maxC
 			}
 		}
 	}
-
-	if toReserved {
-		result.WriteString("%25")
-		result.WriteString(reservedBuffer.String()[1:])
-	}
 }
 
-func getSubstitutionType(value any, col int) string {
+func getSubstitutionType(value any, col int) (string, error) {
 	switch value.(type) {
 	case nil:
-		return SubstitutionTypeEmpty
+		return SubstitutionTypeEmpty, nil
 	case string, float32, float64, int, int8, int16, int32, int64, bool:
-		return SubstitutionTypeString
+		return SubstitutionTypeString, nil
 	case []string, []float32, []float64, []int, []int8, []int16, []int32, []int64, []bool, []any:
-		return SubstitutionTypeList
+		return SubstitutionTypeList, nil
 	case map[string]string, map[string]float32, map[string]float64, map[string]int, map[string]int8, map[string]int16, map[string]int32, map[string]int64, map[string]bool, map[string]any:
-		return SubstitutionTypeMap
+		return SubstitutionTypeMap, nil
 	default:
-		return fmt.Sprintf("illegal class passed as substitution, found %T at col: %d", value, col)
+		return "", fmt.Errorf("illegal class passed as substitution, found %T at col: %d", value, col)
 	}
 }
 
@@ -375,7 +381,13 @@ func getListLength(value any) int {
 	case []bool:
 		return len(value.([]bool))
 	case []any:
-		return len(value.([]any))
+		count := 0
+		for _, v := range value.([]any) {
+			if v != nil {
+				count++
+			}
+		}
+		return count
 	}
 	return 0
 }
@@ -401,7 +413,13 @@ func getMapLength(value any) int {
 	case map[string]bool:
 		return len(value.(map[string]bool))
 	case map[string]any:
-		return len(value.(map[string]any))
+		count := 0
+		for _, v := range value.(map[string]any) {
+			if v != nil {
+				count++
+			}
+		}
+		return count
 	}
 	return 0
 }
@@ -482,12 +500,17 @@ func convertNativeList(value any) ([]string, error) {
 			stringList[index] = str
 		}
 	case []any:
-		for index, val := range value.([]any) {
+		index := 0
+		for _, val := range value.([]any) {
+			if val == nil {
+				continue
+			}
 			str, err := convertNativeTypes(val)
 			if err != nil {
 				return nil, err
 			}
 			stringList[index] = str
+			index++
 		}
 	default:
 		return nil, fmt.Errorf("unrecognized type: %s", value)
@@ -572,6 +595,9 @@ func convertNativeMap(value any) (map[string]string, error) {
 		}
 	case map[string]any:
 		for key, val := range value.(map[string]any) {
+			if val == nil {
+				continue
+			}
 			str, err := convertNativeTypes(val)
 			if err != nil {
 				return nil, err
@@ -607,12 +633,19 @@ func expandToken(
 		return false, fmt.Errorf("found an empty token at col: %d", col)
 	}
 
+	if err := checkVarname(token, col); err != nil {
+		return false, err
+	}
+
 	value, ok := substitutions[token]
 	if !ok {
 		return false, nil
 	}
 
-	substType := getSubstitutionType(value, col)
+	substType, err := getSubstitutionType(value, col)
+	if err != nil {
+		return false, err
+	}
 	if substType == SubstitutionTypeEmpty || isEmpty(substType, value) {
 		return false, nil
 	}
@@ -693,7 +726,9 @@ func addMapValue(operator Op, token string, value map[string]string, result *str
 				addSeparator(operator, result)
 			}
 			addValueElement(operator, token, k, result, maxChar)
-			result.WriteString("=")
+			if operator != OpSemicolon || v != "" {
+				result.WriteString("=")
+			}
 		} else {
 			if i == 0 {
 				addValue(operator, token, k, result, maxChar)

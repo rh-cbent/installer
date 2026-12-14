@@ -2,7 +2,7 @@ module openshift/installer/cluster-api/providers/azure
 
 go 1.26.0
 
-require sigs.k8s.io/cluster-api-provider-azure v1.27.1-0.20261027185733-b40aeba7879b
+require sigs.k8s.io/cluster-api-provider-azure v1.28.1
 
 require (
 	cel.dev/expr v0.25.2 // indirect
@@ -138,8 +138,8 @@ require (
 	sigs.k8s.io/cloud-provider-azure v1.34.3 // indirect
 	sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.9.2 // indirect
 	sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader v0.8.4 // indirect
-	sigs.k8s.io/cluster-api v1.14.2 // indirect
-	sigs.k8s.io/cluster-api/api v1.14.2 // indirect
+	sigs.k8s.io/cluster-api v1.14.3 // indirect
+	sigs.k8s.io/cluster-api/api v1.14.3 // indirect
 	sigs.k8s.io/controller-runtime v0.24.1 // indirect
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect

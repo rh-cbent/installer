@@ -147,7 +147,7 @@ func cacheFile(reader io.Reader, filePath string, sha256Checksum string) (err er
 
 	reader = io.MultiReader(bytes.NewReader(buf), reader)
 	switch {
-	case matchers.Gz(buf):
+	case matchers.Archive[matchers.TypeGz](buf):
 		logrus.Debug("decompressing the image archive as gz")
 		uncompressor, err := gzip.NewReader(reader)
 		if err != nil {
@@ -155,7 +155,7 @@ func cacheFile(reader io.Reader, filePath string, sha256Checksum string) (err er
 		}
 		defer uncompressor.Close()
 		reader = uncompressor
-	case matchers.Xz(buf):
+	case matchers.Archive[matchers.TypeXz](buf):
 		logrus.Debug("decompressing the image archive as xz")
 		uncompressor, err := xz.NewReader(reader)
 		if err != nil {

@@ -17240,7 +17240,7 @@ spec:
         - --feature-gates=PriorityQueue=${EXP_CAPO_PRIORITY_QUEUE:=true},AutoScaleFromZero=${EXP_CAPO_AUTOSCALE_FROM_ZERO:=false}
         command:
         - /manager
-        image: registry.k8s.io/capi-openstack/capi-openstack-controller:v0.15.1
+        image: registry.k8s.io/capi-openstack/capi-openstack-controller:v0.15.2
         imagePullPolicy: IfNotPresent
         livenessProbe:
           httpGet:

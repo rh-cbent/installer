@@ -45,6 +45,9 @@ cloud.google.com/go/container/internal
 # cloud.google.com/go/iam v1.13.0
 ## explicit; go 1.25.0
 cloud.google.com/go/iam/apiv1/iampb
+cloud.google.com/go/iam/credentials/apiv1
+cloud.google.com/go/iam/credentials/apiv1/credentialspb
+cloud.google.com/go/iam/internal
 # cloud.google.com/go/longrunning v1.2.0
 ## explicit; go 1.25.0
 cloud.google.com/go/longrunning
@@ -425,6 +428,7 @@ golang.org/x/sys/windows/registry
 golang.org/x/term
 # golang.org/x/text v0.42.0
 ## explicit; go 1.26.0
+golang.org/x/text/cases
 golang.org/x/text/encoding
 golang.org/x/text/encoding/charmap
 golang.org/x/text/encoding/htmlindex
@@ -1166,6 +1170,7 @@ k8s.io/utils/lru
 k8s.io/utils/net
 k8s.io/utils/path
 k8s.io/utils/ptr
+k8s.io/utils/strings/slices
 k8s.io/utils/third_party/forked/golang/btree
 k8s.io/utils/trace
 # sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.34.0
@@ -1191,9 +1196,10 @@ sigs.k8s.io/cluster-api/util/labels
 sigs.k8s.io/cluster-api/util/labels/format
 sigs.k8s.io/cluster-api/util/patch
 sigs.k8s.io/cluster-api/util/predicates
+sigs.k8s.io/cluster-api/util/record
 sigs.k8s.io/cluster-api/util/secret
-# sigs.k8s.io/cluster-api-provider-gcp v1.13.1-0.20261007182012-ab974db591c8
-## explicit; go 1.26.0
+# sigs.k8s.io/cluster-api-provider-gcp v1.13.1
+## explicit; go 1.25.8
 sigs.k8s.io/cluster-api-provider-gcp
 sigs.k8s.io/cluster-api-provider-gcp/api/v1beta1
 sigs.k8s.io/cluster-api-provider-gcp/cloud
@@ -1218,7 +1224,6 @@ sigs.k8s.io/cluster-api-provider-gcp/exp/controllers
 sigs.k8s.io/cluster-api-provider-gcp/exp/webhooks
 sigs.k8s.io/cluster-api-provider-gcp/feature
 sigs.k8s.io/cluster-api-provider-gcp/pkg/gcp
-sigs.k8s.io/cluster-api-provider-gcp/util/firewall
 sigs.k8s.io/cluster-api-provider-gcp/util/hash
 sigs.k8s.io/cluster-api-provider-gcp/util/location
 sigs.k8s.io/cluster-api-provider-gcp/util/reconciler

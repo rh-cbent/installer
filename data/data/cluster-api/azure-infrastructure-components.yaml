@@ -13099,7 +13099,7 @@ stringData:
   AZURE_SUBSCRIPTION_ID: ""
   AZURE_SYNC_PERIOD: ${AZURE_SYNC_PERIOD:=""}
   AZURE_TENANT_ID: ""
-  AZURE_USER_AGENT_SUFFIX: cluster-api-provider-azure/main
+  AZURE_USER_AGENT_SUFFIX: cluster-api-provider-azure/v1.28.1
 type: Opaque
 ---
 apiVersion: v1
@@ -13390,7 +13390,7 @@ spec:
         - migrate-aso-crds
         command:
         - /manager
-        image: gcr.io/k8s-staging-cluster-api-azure/cluster-api-azure-controller:main
+        image: registry.k8s.io/cluster-api-azure/cluster-api-azure-controller:v1.28.1
         name: migrate-aso-crd-stored-versions
         resources:
           limits:
@@ -13484,8 +13484,8 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
-        image: gcr.io/k8s-staging-cluster-api-azure/cluster-api-azure-controller:main
-        imagePullPolicy: Always
+        image: registry.k8s.io/cluster-api-azure/cluster-api-azure-controller:v1.28.1
+        imagePullPolicy: IfNotPresent
         livenessProbe:
           httpGet:
             path: /healthz

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
 // SPDX-License-Identifier: Apache-2.0
 
+// Package replace rewrites elements in a swagger spec with a $ref.
 package replace
 
 import (
@@ -8,26 +9,21 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path"
 	"strconv"
 
-	"github.com/go-openapi/analysis/internal/debug"
 	"github.com/go-openapi/jsonpointer"
 	"github.com/go-openapi/spec"
 )
 
 const (
 	definitionsPath = "#/definitions"
+	jsonRef         = "$ref"
 	allocMediumMap  = 64
 )
 
-//nolint:gochecknoglobals // it's okay to use a private global for logging
-var debugLog = debug.GetLogger("analysis/flatten/replace", os.Getenv("SWAGGER_DEBUG") != "")
-
 // RewriteSchemaToRef replaces a schema with a Ref.
 func RewriteSchemaToRef(sp *spec.Swagger, key string, ref spec.Ref) error {
-	debugLog("rewriting schema to ref for %s with %s", key, ref.String())
 	_, value, err := getPointerFromKey(sp, key)
 	if err != nil {
 		return err
@@ -64,7 +60,6 @@ func rewriteParentRef(sp *spec.Swagger, key string, ref spec.Ref) error {
 		return err
 	}
 
-	debugLog("rewriting holder for %T", pvalue)
 	switch container := pvalue.(type) {
 	case spec.Response:
 		if err := rewriteParentRef(sp, "#"+parent, ref); err != nil {
@@ -166,8 +161,6 @@ func getPointerFromKey(sp any, key string) (string, any, error) {
 
 	value, _, err := ptr.Get(sp)
 	if err != nil {
-		debugLog("error when getting key: %s with path: %s", key, pth)
-
 		return "", nil, errors.Join(err, ErrReplace)
 	}
 
@@ -186,8 +179,6 @@ func getParentFromKey(sp any, key string) (string, string, any, error) {
 	pth, _ := url.PathUnescape(key[1:])
 
 	parent, entry := path.Dir(pth), path.Base(pth)
-	debugLog("getting schema holder at: %s, with entry: %s", parent, entry)
-
 	pptr, err := jsonpointer.New(parent)
 	if err != nil {
 		return "", "", nil, errors.Join(err, ErrReplace)
@@ -208,7 +199,7 @@ func UpdateRef(sp any, key string, ref spec.Ref) error {
 	default:
 		panic(ErrUnexpectedType)
 	}
-	debugLog("updating ref for %s with %s", key, ref.String())
+
 	pth, value, err := getPointerFromKey(sp, key)
 	if err != nil {
 		return err
@@ -217,6 +208,17 @@ func UpdateRef(sp any, key string, ref spec.Ref) error {
 	switch refable := value.(type) {
 	case *spec.Schema:
 		refable.Ref = ref
+	case map[string]any:
+		// a keyword the Swagger 2.0 model does not map: the node is raw JSON, and the map it
+		// holds is the one in the document - writing to it reaches the document
+		refable[jsonRef] = ref.String()
+	case *any:
+		raw, ok := (*refable).(map[string]any)
+		if !ok {
+			return ErrNoSchemaWithRef(key, value)
+		}
+
+		raw[jsonRef] = ref.String()
 	case *spec.SchemaOrArray:
 		if refable.Schema != nil {
 			refable.Schema.Ref = ref
@@ -226,7 +228,6 @@ func UpdateRef(sp any, key string, ref spec.Ref) error {
 			refable.Schema.Ref = ref
 		}
 	case spec.Schema:
-		debugLog("rewriting holder for %T", refable)
 		_, entry, pvalue, erp := getParentFromKey(sp, key)
 		if erp != nil {
 			return erp
@@ -271,7 +272,6 @@ func UpdateRef(sp any, key string, ref spec.Ref) error {
 
 // UpdateRefWithSchema replaces a ref with a schema (i.e. re-inline schema).
 func UpdateRefWithSchema(sp *spec.Swagger, key string, sch *spec.Schema) error {
-	debugLog("updating ref for %s with schema", key)
 	pth, value, err := getPointerFromKey(sp, key)
 	if err != nil {
 		return err

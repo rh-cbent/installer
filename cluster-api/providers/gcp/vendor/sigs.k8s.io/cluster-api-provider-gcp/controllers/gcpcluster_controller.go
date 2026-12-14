@@ -18,15 +18,12 @@ package controllers
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/filter"
 	"github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta"
 	"github.com/pkg/errors"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/tools/record"
 	infrav1 "sigs.k8s.io/cluster-api-provider-gcp/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-gcp/cloud"
 	"sigs.k8s.io/cluster-api-provider-gcp/cloud/scope"
@@ -40,6 +37,7 @@ import (
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/annotations"
 	"sigs.k8s.io/cluster-api/util/predicates"
+	"sigs.k8s.io/cluster-api/util/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -50,22 +48,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
-// clusterReconcilers returns the reconcilers in the order they must run: the network must exist
-// before the firewalls, and the subnets are needed by the internal load balancer. Deletion runs
-// them in reverse.
-func clusterReconcilers(clusterScope *scope.ClusterScope) []cloud.NamedReconciler {
-	return []cloud.NamedReconciler{
-		{Name: "networks", Reconciler: networks.New(clusterScope)},
-		{Name: "firewalls", Reconciler: firewalls.New(clusterScope)},
-		{Name: "subnets", Reconciler: subnets.New(clusterScope)},
-		{Name: "loadbalancers", Reconciler: loadbalancers.New(clusterScope)},
-	}
-}
-
 // GCPClusterReconciler reconciles a GCPCluster object.
 type GCPClusterReconciler struct {
 	client.Client
-	Recorder         record.EventRecorder
 	ReconcileTimeout time.Duration
 	WatchFilterValue string
 }
@@ -114,7 +99,6 @@ func (r *GCPClusterReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Ma
 		return errors.Wrap(err, "failed adding a watch for ready clusters")
 	}
 
-	r.Recorder = mgr.GetEventRecorderFor("gcpcluster-controller")
 	return nil
 }
 
@@ -160,9 +144,9 @@ func (r *GCPClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, errors.Errorf("failed to create scope: %+v", err)
 	}
 
-	// Always close the scope when exiting this function so we can persist any GCPCluster changes.
+	// Always close the scope when exiting this function so we can persist any GCPMachine changes.
 	defer func() {
-		if err := clusterScope.Close(ctx); err != nil && reterr == nil {
+		if err := clusterScope.Close(); err != nil && reterr == nil {
 			reterr = err
 		}
 	}()
@@ -181,7 +165,7 @@ func (r *GCPClusterReconciler) reconcile(ctx context.Context, clusterScope *scop
 	log.Info("Reconciling GCPCluster")
 
 	controllerutil.AddFinalizer(clusterScope.GCPCluster, infrav1.ClusterFinalizer)
-	if err := clusterScope.PatchObject(ctx); err != nil {
+	if err := clusterScope.PatchObject(); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -214,10 +198,18 @@ func (r *GCPClusterReconciler) reconcile(ctx context.Context, clusterScope *scop
 
 	clusterScope.SetFailureDomains(failureDomains)
 
-	for _, rec := range clusterReconcilers(clusterScope) {
-		if err := rec.Reconciler.Reconcile(ctx); err != nil {
-			log.Error(err, "Reconcile error", "reconciler", rec.Name)
-			r.Recorder.Eventf(clusterScope.GCPCluster, corev1.EventTypeWarning, "GCPClusterReconcile", "Reconcile error - %v", err)
+	reconcilers := []cloud.Reconciler{
+		networks.New(clusterScope),
+		firewalls.New(clusterScope),
+		// Reconcile subnets before loadbalancers since subnet is needed for internal LB
+		subnets.New(clusterScope),
+		loadbalancers.New(clusterScope),
+	}
+
+	for _, r := range reconcilers {
+		if err := r.Reconcile(ctx); err != nil {
+			log.Error(err, "Reconcile error")
+			record.Warnf(clusterScope.GCPCluster, "GCPClusterReconcile", "Reconcile error - %v", err)
 			return ctrl.Result{}, err
 		}
 	}
@@ -225,13 +217,13 @@ func (r *GCPClusterReconciler) reconcile(ctx context.Context, clusterScope *scop
 	controlPlaneEndpoint := clusterScope.ControlPlaneEndpoint()
 	if controlPlaneEndpoint.Host == "" {
 		log.Info("GCPCluster does not have control-plane endpoint yet. Reconciling")
-		r.Recorder.Event(clusterScope.GCPCluster, corev1.EventTypeNormal, "GCPClusterReconcile", "Waiting for control-plane endpoint")
+		record.Event(clusterScope.GCPCluster, "GCPClusterReconcile", "Waiting for control-plane endpoint")
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
-	r.Recorder.Eventf(clusterScope.GCPCluster, corev1.EventTypeNormal, "GCPClusterReconcile", "Got control-plane endpoint - %s", controlPlaneEndpoint.Host)
+	record.Eventf(clusterScope.GCPCluster, "GCPClusterReconcile", "Got control-plane endpoint - %s", controlPlaneEndpoint.Host)
 	clusterScope.SetReady()
-	r.Recorder.Event(clusterScope.GCPCluster, corev1.EventTypeNormal, "GCPClusterReconcile", "Reconciled")
+	record.Event(clusterScope.GCPCluster, "GCPClusterReconcile", "Reconciled")
 	return ctrl.Result{}, nil
 }
 
@@ -239,19 +231,22 @@ func (r *GCPClusterReconciler) reconcileDelete(ctx context.Context, clusterScope
 	log := log.FromContext(ctx)
 	log.Info("Reconciling Delete GCPCluster")
 
-	// Delete in reverse dependency order: everything else must be removed before the network.
-	reconcilers := clusterReconcilers(clusterScope)
-	slices.Reverse(reconcilers)
+	reconcilers := []cloud.Reconciler{
+		loadbalancers.New(clusterScope),
+		subnets.New(clusterScope),
+		firewalls.New(clusterScope),
+		networks.New(clusterScope),
+	}
 
-	for _, rec := range reconcilers {
-		if err := rec.Reconciler.Delete(ctx); err != nil {
-			log.Error(err, "Reconcile error", "reconciler", rec.Name)
-			r.Recorder.Eventf(clusterScope.GCPCluster, corev1.EventTypeWarning, "GCPClusterReconcile", "Reconcile error - %v", err)
+	for _, r := range reconcilers {
+		if err := r.Delete(ctx); err != nil {
+			log.Error(err, "Reconcile error")
+			record.Warnf(clusterScope.GCPCluster, "GCPClusterReconcile", "Reconcile error - %v", err)
 			return err
 		}
 	}
 
 	controllerutil.RemoveFinalizer(clusterScope.GCPCluster, infrav1.ClusterFinalizer)
-	r.Recorder.Event(clusterScope.GCPCluster, corev1.EventTypeNormal, "GCPClusterReconcile", "Reconciled")
+	record.Event(clusterScope.GCPCluster, "GCPClusterReconcile", "Reconciled")
 	return nil
 }

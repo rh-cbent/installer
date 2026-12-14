@@ -5,21 +5,17 @@ package loads
 
 import (
 	"bytes"
-	"encoding/gob"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"slices"
 
 	"github.com/go-openapi/analysis"
 	"github.com/go-openapi/spec"
-	"github.com/go-openapi/swag/yamlutils"
+	"github.com/go-openapi/swag/jsonutils"
+	"github.com/go-openapi/swag/loading"
 )
-
-func init() {
-	gob.Register(map[string]any{})
-	gob.Register([]any{})
-}
 
 // Document represents a swagger spec document.
 type Document struct {
@@ -105,27 +101,32 @@ func Spec(path string, opts ...LoaderOption) (*Document, error) {
 }
 
 // Analyzed creates a new analyzed spec document for a root [json.RawMessage].
+//
+// The data may also hold a YAML document, which Analyzed converts to JSON.
+// Use [WithLoadingOptions] with [github.com/go-openapi/swag/loading.WithYAMLOptions] to change how it is read.
 func Analyzed(data json.RawMessage, version string, options ...LoaderOption) (*Document, error) {
 	if version == "" {
 		version = "2.0"
 	}
 	if version != "2.0" {
-		return nil, fmt.Errorf("spec version %q is not supported: %w", version, ErrLoads)
+		return nil, fmt.Errorf("%w: spec version %q is not supported", ErrLoads, version)
 	}
 
-	raw, err := trimData(data) // trim blanks, then convert yaml docs into json
+	ldr := loaderFromOptions(options)
+
+	raw, err := toJSON(data, ldr.loadingOptions)
 	if err != nil {
 		return nil, err
 	}
 
 	swspec := new(spec.Swagger)
 	if err = json.Unmarshal(raw, swspec); err != nil {
-		return nil, errors.Join(err, ErrLoads)
+		return nil, errLoads(err)
 	}
 
 	origsqspec, err := cloneSpec(swspec)
 	if err != nil {
-		return nil, errors.Join(err, ErrLoads)
+		return nil, errLoads(err)
 	}
 
 	d := &Document{
@@ -134,13 +135,32 @@ func Analyzed(data json.RawMessage, version string, options ...LoaderOption) (*D
 		spec:       swspec,
 		raw:        raw,
 		origSpec:   origsqspec,
-		pathLoader: loaderFromOptions(options),
+		pathLoader: ldr,
 	}
 
 	return d, nil
 }
 
-func trimData(in json.RawMessage) (json.RawMessage, error) {
+// rawDocument is a file system that serves one document in memory, under any name.
+//
+// The YAML options are private to the loading package. Loading the document through [loading.YAMLDoc] applies them.
+type rawDocument []byte
+
+// Open always fails: the loading package only calls ReadFile.
+func (d rawDocument) Open(string) (fs.File, error) {
+	return nil, fs.ErrNotExist
+}
+
+// ReadFile returns the document.
+func (d rawDocument) ReadFile(string) ([]byte, error) {
+	return d, nil
+}
+
+// toJSON returns a JSON document without the blanks around it, and converts any other document from YAML.
+//
+// The YAML parser receives the document untouched: leading blanks count in its indentation and in the positions
+// that errors give. The parser also skips a byte order mark, so a JSON document that starts with one is read as YAML.
+func toJSON(in json.RawMessage, opts []loading.Option) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(in)
 	if len(trimmed) == 0 {
 		return in, nil
@@ -150,15 +170,9 @@ func trimData(in json.RawMessage) (json.RawMessage, error) {
 		return trimmed, nil
 	}
 
-	// assume yaml doc: convert it to json
-	yml, err := yamlutils.BytesToYAMLDoc(trimmed)
+	d, err := loading.YAMLDoc("document.yaml", append(slices.Clone(opts), loading.WithFS(rawDocument(in)))...)
 	if err != nil {
-		return nil, fmt.Errorf("analyzed: %w: %w", err, ErrLoads)
-	}
-
-	d, err := yamlutils.YAMLToJSON(yml)
-	if err != nil {
-		return nil, fmt.Errorf("analyzed: %w: %w", err, ErrLoads)
+		return nil, fmt.Errorf("analyzed: %w", errLoads(err))
 	}
 
 	return d, nil
@@ -264,8 +278,16 @@ func (d *Document) ResetDefinitions() *Document {
 
 // Pristine creates a new pristine document instance based on the input data.
 func (d *Document) Pristine() *Document {
-	raw, _ := json.Marshal(d.Spec()) //nolint:errchkjson  // the spec always marshals to JSON
-	dd, _ := Analyzed(raw, d.Version())
+	raw, err := json.Marshal(d.Spec())
+	if err != nil {
+		return nil
+	}
+
+	dd, err := Analyzed(raw, d.Version())
+	if err != nil {
+		return nil
+	}
+
 	dd.pathLoader = d.pathLoader
 	dd.specFilePath = d.specFilePath
 
@@ -277,14 +299,16 @@ func (d *Document) SpecFilePath() string {
 	return d.specFilePath
 }
 
+// cloneSpec deep-copies a specification through its JSON representation.
+//
+// It used to go through gob, which omits a field holding the zero value for its type and
+// flattens a pointer to what it points at, so an optional number that was present and zero came
+// back nil: "minimum": 0, "maximum": 0, "maxLength": 0, "maxItems": 0 and "maxProperties": 0 were
+// dropped from the copy, at any depth and with no error. That copy is what OrigSpec returns and
+// what ResetDefinitions writes back over the live definitions.
 func cloneSpec(src *spec.Swagger) (*spec.Swagger, error) {
-	var b bytes.Buffer
-	if err := gob.NewEncoder(&b).Encode(src); err != nil {
-		return nil, err
-	}
-
 	var dst spec.Swagger
-	if err := gob.NewDecoder(&b).Decode(&dst); err != nil {
+	if err := jsonutils.FromDynamicJSON(src, &dst); err != nil {
 		return nil, err
 	}
 

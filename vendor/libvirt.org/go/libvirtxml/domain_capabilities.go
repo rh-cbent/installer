@@ -49,14 +49,25 @@ type DomainCapsVCPU struct {
 }
 
 type DomainCapsOS struct {
-	Supported string              `xml:"supported,attr"`
-	Loader    *DomainCapsOSLoader `xml:"loader"`
-	Enums     []DomainCapsEnum    `xml:"enum"`
+	Supported        string                        `xml:"supported,attr"`
+	Loader           *DomainCapsOSLoader           `xml:"loader"`
+	VarStore         *DomainCapsOSVarStore         `xml:"varstore"`
+	FirmwareFeatures *DomainCapsOSFirmwareFeatures `xml:"firmwareFeatures"`
+	Enums            []DomainCapsEnum              `xml:"enum"`
 }
 
 type DomainCapsOSLoader struct {
 	Supported string           `xml:"supported,attr"`
 	Values    []string         `xml:"value"`
+	Enums     []DomainCapsEnum `xml:"enum"`
+}
+
+type DomainCapsOSVarStore struct {
+	Supported string `xml:"supported,attr"`
+}
+
+type DomainCapsOSFirmwareFeatures struct {
+	Supported string           `xml:"supported,attr"`
 	Enums     []DomainCapsEnum `xml:"enum"`
 }
 
@@ -80,6 +91,7 @@ type DomainCapsCPUMode struct {
 	Vendor      string                    `xml:"vendor,omitempty"`
 	MaxPhysAddr *DomainCapsCPUMaxPhysAddr `xml:"maxphysaddr"`
 	Features    []DomainCapsCPUFeature    `xml:"feature"`
+	Blockers    []DomainCapsCPUBlockers   `xml:"blockers"`
 	Enums       []DomainCapsEnum          `xml:"enum"`
 }
 
@@ -89,11 +101,21 @@ type DomainCapsCPUModel struct {
 	Fallback   string `xml:"fallback,attr,omitempty"`
 	Deprecated string `xml:"deprecated,attr,omitempty"`
 	Vendor     string `xml:"vendor,attr,omitempty"`
+	Canonical  string `xml:"canonical,attr,omitempty"`
 }
 
 type DomainCapsCPUFeature struct {
 	Policy string `xml:"policy,attr,omitempty"`
 	Name   string `xml:"name,attr"`
+}
+
+type DomainCapsCPUBlockers struct {
+	Model    string                        `xml:"model,attr"`
+	Features []DomainCapsCPUBlockedFeature `xml:"feature"`
+}
+
+type DomainCapsCPUBlockedFeature struct {
+	Name string `xml:"name,attr"`
 }
 
 type DomainCapsEnum struct {
@@ -117,6 +139,9 @@ type DomainCapsDevices struct {
 	Redirdev   *DomainCapsDevice `xml:"redirdev"`
 	Channel    *DomainCapsDevice `xml:"channel"`
 	Crypto     *DomainCapsDevice `xml:"crypto"`
+	Interface  *DomainCapsDevice `xml:"interface"`
+	Panic      *DomainCapsDevice `xml:"panic"`
+	Console    *DomainCapsDevice `xml:"console"`
 }
 
 type DomainCapsDevice struct {
@@ -132,9 +157,12 @@ type DomainCapsFeatures struct {
 	Backup            *DomainCapsFeatureBackup            `xml:"backup"`
 	AsyncTeardown     *DomainCapsFeatureAsyncTeardown     `xml:"async-teardown"`
 	S390PV            *DomainCapsFeatureS390PV            `xml:"s390-pv"`
+	PS2               *DomainCapsFeaturePS2               `xml:"ps2"`
+	TDX               *DomainCapsFeatureTDX               `xml:"tdx"`
 	SEV               *DomainCapsFeatureSEV               `xml:"sev"`
 	SGX               *DomainCapsFeatureSGX               `xml:"sgx"`
 	HyperV            *DomainCapsFeatureHyperV            `xml:"hyperv"`
+	LaunchSecurity    *DomainCapsFeatureLaunchSecurity    `xml:"launchSecurity"`
 }
 
 type DomainCapsFeatureGIC struct {
@@ -166,12 +194,21 @@ type DomainCapsFeatureS390PV struct {
 	Supported string `xml:"supported,attr"`
 }
 
+type DomainCapsFeaturePS2 struct {
+	Supported string `xml:"supported,attr"`
+}
+
+type DomainCapsFeatureTDX struct {
+	Supported string `xml:"supported,attr"`
+}
+
 type DomainCapsFeatureSEV struct {
 	Supported       string `xml:"supported,attr"`
 	CBitPos         uint   `xml:"cbitpos,omitempty"`
 	ReducedPhysBits uint   `xml:"reducedPhysBits,omitempty"`
 	MaxGuests       uint   `xml:"maxGuests,omitempty"`
 	MaxESGuests     uint   `xml:"maxESGuests,omitempty"`
+	Cpu0ID          string `xml:"cpu0Id,omitempty"`
 }
 
 type DomainCapsFeatureSGX struct {
@@ -198,7 +235,21 @@ type DomainCapsFeatureSGXSection struct {
 	Unit string `xml:"unit,attr"`
 }
 
+type DomainCapsFeatureHyperVDefaults struct {
+	Spinlocks        uint   `xml:"spinlocks,omitempty"`
+	STimerDirect     string `xml:"stimer_direct,omitempty"`
+	TLBFlushDirect   string `xml:"tlbflush_direct,omitempty"`
+	TLBFlushExtended string `xml:"tlbflush_extended,omitempty"`
+	VendorID         string `xml:"vendor_id,omitempty"`
+}
+
 type DomainCapsFeatureHyperV struct {
+	Supported string                           `xml:"supported,attr"`
+	Enums     []DomainCapsEnum                 `xml:"enum"`
+	Defaults  *DomainCapsFeatureHyperVDefaults `xml:"defaults"`
+}
+
+type DomainCapsFeatureLaunchSecurity struct {
 	Supported string           `xml:"supported,attr"`
 	Enums     []DomainCapsEnum `xml:"enum"`
 }

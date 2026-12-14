@@ -1,7 +1,6 @@
 package ext4
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 )
@@ -19,7 +18,7 @@ type Directory struct {
 }
 
 // toBytes convert our entries to raw bytes. Provides checksum as well. Final returned byte slice will be a multiple of bytesPerBlock.
-func (d *Directory) toBytes(bytesPerBlock uint32, checksumFunc checksumAppender) []byte {
+func (d *Directory) toBytes(bytesPerBlock uint32, checksumFunc checksumAppender, withChecksums bool) []byte {
 	b := make([]byte, 0)
 	var (
 		previousLength int
@@ -30,29 +29,50 @@ func (d *Directory) toBytes(bytesPerBlock uint32, checksumFunc checksumAppender)
 	if len(d.entries) == 0 {
 		return b
 	}
+	checksumSize := 0
+	if withChecksums {
+		checksumSize = minDirEntryLength
+	}
+	blockLimit := int(bytesPerBlock) - checksumSize
 	lastEntryCount = len(d.entries) - 1
 	for i, de := range d.entries {
 		b2 := de.toBytes(0)
 		switch {
-		case len(block)+len(b2) > int(bytesPerBlock)-minDirEntryLength:
+		case len(block)+len(b2) > blockLimit:
 			// if adding this one will go past the end of the block, pad out the previous
 			block = block[:len(block)-previousLength]
-			previousB := previousEntry.toBytes(uint16(int(bytesPerBlock) - len(block) - minDirEntryLength))
+			previousB := previousEntry.toBytes(uint16(blockLimit - len(block)))
 			block = append(block, previousB...)
 			// add the checksum
-			block = checksumFunc(block)
+			if withChecksums {
+				block = checksumFunc(block)
+			}
 			b = append(b, block...)
 			// start a new block
 			block = make([]byte, 0)
+			// add current entry to the new block
+			if i == lastEntryCount {
+				b2 = de.toBytes(uint16(blockLimit - len(block)))
+				block = append(block, b2...)
+				if withChecksums {
+					block = checksumFunc(block)
+				}
+				b = append(b, block...)
+				block = make([]byte, 0)
+			} else {
+				block = append(block, b2...)
+			}
 		case i == lastEntryCount:
 			// if this is the last one, pad it out
-			b2 = de.toBytes(uint16(int(bytesPerBlock) - len(block) - minDirEntryLength))
+			b2 = de.toBytes(uint16(blockLimit - len(block)))
 			block = append(block, b2...)
 			// add the checksum
-			block = checksumFunc(block)
+			if withChecksums {
+				block = checksumFunc(block)
+			}
 			b = append(b, block...)
 			// start a new block
-			block = make([]byte, 0)
+			block = make([]byte, 0, len(block))
 		default:
 			block = append(block, b2...)
 		}
@@ -121,9 +141,10 @@ func parseDirectoryTreeRoot(b []byte, largeDir bool) (node *directoryHashRoot, e
 	if dotFileType != dirFileTypeDirectory {
 		return nil, fmt.Errorf("directory hash tree root dot file type is %d and not %v", dotFileType, dirFileTypeDirectory)
 	}
-	dotName := b[0x8:0xc]
-	if !bytes.Equal(dotName, []byte{'.', 0, 0, 0}) {
-		return nil, fmt.Errorf("directory hash tree root dot name is %s and not '.'", dotName)
+	// Only check the meaningful name bytes (name_len=1); padding bytes beyond
+	// that are not guaranteed to be zero by the ext4 spec.
+	if b[0x8] != '.' {
+		return nil, fmt.Errorf("directory hash tree root dot name is %q and not '.'", b[0x8:0x9])
 	}
 
 	// dotdot parameters
@@ -136,9 +157,9 @@ func parseDirectoryTreeRoot(b []byte, largeDir bool) (node *directoryHashRoot, e
 	if dotdotFileType != dirFileTypeDirectory {
 		return nil, fmt.Errorf("directory hash tree root dotdot file type is %d and not %v", dotdotFileType, dirFileTypeDirectory)
 	}
-	dotdotName := b[0x14:0x18]
-	if !bytes.Equal(dotdotName, []byte{'.', '.', 0, 0}) {
-		return nil, fmt.Errorf("directory hash tree root dotdot name is %s and not '..'", dotdotName)
+	// Same: only check name_len=2 bytes; padding is not guaranteed to be zero.
+	if b[0x14] != '.' || b[0x15] != '.' {
+		return nil, fmt.Errorf("directory hash tree root dotdot name is %q and not '..'", b[0x14:0x16])
 	}
 
 	treeInformation := b[0x1d]

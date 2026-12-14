@@ -18,13 +18,11 @@ package v1beta1
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/strings/slices"
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
-	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 )
 
 const (
@@ -97,88 +95,7 @@ type ClusterNetwork struct {
 	// Service defines the range of CIDRBlock list from where it gets the IP address.
 	// +optional
 	Service *ClusterNetworkService `json:"service,omitempty"`
-
-	// GatewayAPIChannel controls whether the GKE-managed Gateway API controller
-	// is enabled on the cluster, and which release channel it runs on.
-	// +optional
-	GatewayAPIChannel *GatewayAPIChannel `json:"gatewayAPIChannel,omitempty"`
-
-	// DatapathProvider represents the desired datapath provider for the GKE cluster.
-	// If unspecified, GKE uses the default IPTables-based kube-proxy implementation.
-	// This field is immutable once the cluster has been created, and is always
-	// "advanced" (Dataplane V2) for Autopilot clusters.
-	// +optional
-	DatapathProvider *DatapathProvider `json:"datapathProvider,omitempty"`
-
-	// DNSConfig represents the cluster DNS configuration for the GKE cluster.
-	// Once set, it cannot be removed entirely, though its contents may be changed.
-	// +optional
-	DNSConfig *DNSConfig `json:"dnsConfig,omitempty"`
 }
-
-// GatewayAPIChannel is the release channel of the GKE Gateway API controller.
-// +kubebuilder:validation:Enum=disabled;standard
-type GatewayAPIChannel string
-
-// DatapathProvider represents the desired datapath provider for the GKE cluster. The provider
-// selects the implementation of the Kubernetes networking model for service resolution and
-// network policy enforcement.
-// +kubebuilder:validation:Enum=legacy;advanced
-type DatapathProvider string
-
-const (
-	// LegacyDatapath uses the IPTables-based implementation based on kube-proxy.
-	LegacyDatapath DatapathProvider = "legacy"
-	// AdvancedDatapath uses the eBPF-based GKE Dataplane V2. See the [GKE Dataplane V2
-	// documentation](https://cloud.google.com/kubernetes-engine/docs/how-to/dataplane-v2) for more.
-	AdvancedDatapath DatapathProvider = "advanced"
-)
-
-// DNSConfig represents the cluster DNS configuration for the GKE cluster.
-type DNSConfig struct {
-	// ClusterDNS represents which in-cluster DNS provider should be used.
-	// If not specified, defaults to the GKE default DNS provider (kube-dns).
-	// +optional
-	ClusterDNS *ClusterDNS `json:"clusterDNS,omitempty"`
-	// ClusterDNSScope represents the scope of access to the GKE cluster DNS records.
-	// If not specified, defaults to cluster scope.
-	// +optional
-	ClusterDNSScope *ClusterDNSScope `json:"clusterDNSScope,omitempty"`
-	// ClusterDNSDomain is the suffix used for all GKE cluster service records.
-	// +optional
-	ClusterDNSDomain *string `json:"clusterDNSDomain,omitempty"`
-}
-
-// ClusterDNS represents the in-cluster DNS provider.
-// +kubebuilder:validation:Enum=platform;cloud-dns;kube-dns
-type ClusterDNS string
-
-const (
-	// PlatformDefault uses the GKE default DNS provider for DNS resolution.
-	PlatformDefault ClusterDNS = "platform"
-	// CloudDNS uses Cloud DNS for DNS resolution.
-	CloudDNS ClusterDNS = "cloud-dns"
-	// KubeDNS uses kube-dns for DNS resolution.
-	KubeDNS ClusterDNS = "kube-dns"
-)
-
-// ClusterDNSScope represents the scope of access to GKE cluster DNS records.
-// +kubebuilder:validation:Enum=cluster;vpc
-type ClusterDNSScope string
-
-const (
-	// ClusterScope scopes DNS records to be accessible from within the cluster.
-	ClusterScope ClusterDNSScope = "cluster"
-	// VPCScope scopes DNS records to be accessible from within the VPC.
-	VPCScope ClusterDNSScope = "vpc"
-)
-
-const (
-	// GatewayAPIChannelDisabled disables the GKE-managed Gateway API controller.
-	GatewayAPIChannelDisabled GatewayAPIChannel = "disabled"
-	// GatewayAPIChannelStandard enables the GKE-managed Gateway API controller on the standard channel.
-	GatewayAPIChannelStandard GatewayAPIChannel = "standard"
-)
 
 // WorkloadIdentityConfig allows workloads in your GKE clusters to impersonate Identity and Access Management (IAM)
 // service accounts to access Google Cloud services.
@@ -223,6 +140,12 @@ type ClusterSecurity struct {
 // GCPManagedControlPlaneSpec defines the desired state of GCPManagedControlPlane.
 type GCPManagedControlPlaneSpec struct {
 	GCPManagedControlPlaneClassSpec `json:",inline"`
+
+	// ClusterName allows you to specify the name of the GKE cluster.
+	// If you don't specify a name then a default name will be created
+	// based on the namespace and name of the managed control plane.
+	// +optional
+	ClusterName string `json:"clusterName,omitempty"`
 
 	// Description describe the cluster.
 	// +optional
@@ -280,7 +203,7 @@ type GCPManagedControlPlaneStatus struct {
 // +kubebuilder:storageversion
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Cluster",type="string",JSONPath=".metadata.labels.cluster\\.x-k8s\\.io/cluster-name",description="Cluster to which this GCPManagedControlPlane belongs"
-// +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready",description="Control plane is ready"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.ready",description="Control plane is ready"
 // +kubebuilder:printcolumn:name="CurrentVersion",type="string",JSONPath=".status.currentVersion",description="The current Kubernetes version"
 // +kubebuilder:printcolumn:name="Version",type="string",JSONPath=".status.version",description="The Kubernetes version of the GKE control plane"
 // +kubebuilder:printcolumn:name="Endpoint",type="string",JSONPath=".spec.endpoint",description="API Endpoint",priority=1
@@ -387,12 +310,6 @@ func (r *GCPManagedControlPlane) SetConditions(conditions clusterv1beta1.Conditi
 	r.Status.Conditions = conditions
 }
 
-// IsDeleted reports whether the GKE control plane has finished deleting.
-func (r *GCPManagedControlPlane) IsDeleted() bool {
-	condition := ptr.Deref(v1beta1conditions.Get(r, GKEControlPlaneDeletingCondition), clusterv1beta1.Condition{})
-	return condition.Reason == GKEControlPlaneDeletedReason
-}
-
 func init() {
-	objectTypes = append(objectTypes, &GCPManagedControlPlane{}, &GCPManagedControlPlaneList{})
+	SchemeBuilder.Register(&GCPManagedControlPlane{}, &GCPManagedControlPlaneList{})
 }

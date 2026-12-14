@@ -1,9 +1,12 @@
 package jsonserialization
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
+	"strconv"
+	"strings"
 )
 
 type numericRange struct {
@@ -89,6 +92,36 @@ func as[T any](in interface{}, out T) error {
 	}
 
 	outType := nestedOutVal.Type()
+
+	// Numbers encoded as JSON strings arrive as plain strings after dereferencing.
+	// Parse int64 decimal integers without a floating-point conversion. Other
+	// numeric forms use the existing range and decimal compatibility checks.
+	if s, ok := in.(string); ok && isNumericType(outType) {
+		s = strings.TrimSpace(s)
+		if outType.Kind() == reflect.Int64 {
+			if parsed, err := strconv.ParseInt(s, 10, 64); err == nil {
+				outVal.Elem().Set(reflect.ValueOf(parsed).Convert(outType))
+				return nil
+			} else if errors.Is(err, strconv.ErrRange) {
+				digits := s
+				if digits[0] == '+' || digits[0] == '-' {
+					digits = digits[1:]
+				}
+				if strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) == -1 {
+					return fmt.Errorf("value '%v' is not compatible with type %T", in, nestedOutVal.Interface())
+				}
+			}
+		}
+		parsed, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return fmt.Errorf("value '%v' is not compatible with type %T", in, nestedOutVal.Interface())
+		}
+		if !isCompatibleInt(parsed, outType) {
+			return fmt.Errorf("value '%v' is not compatible with type %T", in, nestedOutVal.Interface())
+		}
+		outVal.Elem().Set(reflect.ValueOf(parsed).Convert(outType))
+		return nil
+	}
 
 	if !isCompatible(in, outType) {
 		return fmt.Errorf("value '%v' is not compatible with type %T", in, nestedOutVal.Interface())

@@ -17,29 +17,35 @@ limitations under the License.
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/nutanix-cloud-native/prism-go-client/utils"
-	prismclientv3 "github.com/nutanix-cloud-native/prism-go-client/v3"
+	vmmconfig "github.com/nutanix/ntnx-api-golang-clients/vmm-go-client/v4/models/vmm/v4/ahv/config"
+	imageModels "github.com/nutanix/ntnx-api-golang-clients/vmm-go-client/v4/models/vmm/v4/content"
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/utils/ptr"
-	capiv1 "sigs.k8s.io/cluster-api/api/v1beta1"
+	capiv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1" //nolint:staticcheck // suppress complaining on Deprecated package
+	capiv1beta2 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	capiutil "sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/annotations"
-	"sigs.k8s.io/cluster-api/util/conditions"
-	"sigs.k8s.io/cluster-api/util/patch"
+	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"         //nolint:staticcheck // suppress complaining on Deprecated package
+	v1beta2conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions/v1beta2" //nolint:staticcheck // suppress complaining on Deprecated package
+	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"                   //nolint:staticcheck // suppress complaining on Deprecated package
+
 	"sigs.k8s.io/cluster-api/util/predicates"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -51,15 +57,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
-	nutanixclient "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/client"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
-)
-
-const (
-	projectKind = "project"
-
-	deviceTypeCDROM = "CDROM"
-	adapterTypeIDE  = "IDE"
 )
 
 var (
@@ -68,6 +66,10 @@ var (
 	minMachineMemorySize     resource.Quantity
 	minVCPUsPerSocket        = 1
 	minVCPUSockets           = 1
+)
+
+const (
+	vmCustomAttributePrefix4ProviderID = "providerid:"
 )
 
 func init() {
@@ -79,6 +81,10 @@ func init() {
 // NutanixMachineReconciler reconciles a NutanixMachine object
 type NutanixMachineReconciler struct {
 	client.Client
+	// APIReader reads directly from the API server (bypassing the cache). Metro VM placement uses it
+	// to enumerate sibling NutanixMachines so concurrent reconciles all observe the same set and
+	// compute the same balanced placement, instead of racing on a stale informer cache.
+	APIReader         client.Reader
 	SecretInformer    coreinformers.SecretInformer
 	ConfigMapInformer coreinformers.ConfigMapInformer
 	Scheme            *runtime.Scheme
@@ -104,6 +110,9 @@ func NewNutanixMachineReconciler(client client.Client, secretInformer coreinform
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *NutanixMachineReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
 	copts := controller.Options{
 		MaxConcurrentReconciles: r.controllerConfig.MaxConcurrentReconciles,
 		RateLimiter:             r.controllerConfig.RateLimiter,
@@ -120,7 +129,7 @@ func (r *NutanixMachineReconciler) SetupWithManager(ctx context.Context, mgr ctr
 		For(&infrav1.NutanixMachine{}).
 		// Watch the CAPI resource that owns this infrastructure resource.
 		Watches(
-			&capiv1.Machine{},
+			&capiv1beta2.Machine{},
 			handler.EnqueueRequestsFromMapFunc(
 				capiutil.MachineToInfrastructureMapFunc(
 					infrav1.GroupVersion.WithKind("NutanixMachine"),
@@ -134,9 +143,9 @@ func (r *NutanixMachineReconciler) SetupWithManager(ctx context.Context, mgr ctr
 			),
 		).
 		Watches(
-			&capiv1.Cluster{},
+			&capiv1beta2.Cluster{},
 			handler.EnqueueRequestsFromMapFunc(clusterToObjectFunc),
-			builder.WithPredicates(predicates.ClusterPausedTransitionsOrInfrastructureReady(r.Scheme, ctrl.LoggerFrom(ctx))),
+			builder.WithPredicates(predicates.ClusterPausedTransitionsOrInfrastructureProvisioned(r.Scheme, ctrl.LoggerFrom(ctx))),
 		).
 		WithOptions(copts).
 		Complete(r)
@@ -160,15 +169,15 @@ func (r *NutanixMachineReconciler) mapNutanixClusterToNutanixMachines() handler.
 			log.Error(err, "error occurred finding CAPI cluster for NutanixCluster")
 			return nil
 		}
-		searchLabels := map[string]string{capiv1.ClusterNameLabel: cluster.Name}
-		machineList := &capiv1.MachineList{}
+		searchLabels := map[string]string{capiv1beta2.ClusterNameLabel: cluster.Name}
+		machineList := &capiv1beta2.MachineList{}
 		if err := r.List(ctx, machineList, client.InNamespace(cluster.Namespace), client.MatchingLabels(searchLabels)); err != nil {
 			log.V(1).Error(err, "failed to list machines for cluster")
 			return nil
 		}
 		requests := make([]ctrl.Request, 0)
 		for _, m := range machineList.Items {
-			if m.Spec.InfrastructureRef.Name == "" || m.Spec.InfrastructureRef.GroupVersionKind().Kind != "NutanixMachine" {
+			if m.Spec.InfrastructureRef.Name == "" || m.Spec.InfrastructureRef.Kind != "NutanixMachine" {
 				continue
 			}
 
@@ -254,7 +263,7 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	// Initialize the patch helper.
-	patchHelper, err := patch.NewHelper(ntxMachine, r.Client)
+	patchHelper, err := v1beta1patch.NewHelper(ntxMachine, r.Client)
 	if err != nil {
 		log.Error(err, "failed to configure the patch helper")
 		return ctrl.Result{Requeue: true}, nil
@@ -268,13 +277,21 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return reconcile.Result{}, err
 	}
 
+	convergedClient, err := getPrismCentralConvergedV4ClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
+	if err != nil {
+		log.Error(err, "error occurred while fetching prism central converged client")
+		return reconcile.Result{}, err
+	}
+
 	rctx := &nctx.MachineContext{
-		Context:        ctx,
-		Cluster:        cluster,
-		Machine:        machine,
-		NutanixCluster: ntxCluster,
-		NutanixMachine: ntxMachine,
-		NutanixClient:  v3Client,
+		Context:         ctx,
+		Cluster:         cluster,
+		Machine:         machine,
+		NutanixCluster:  ntxCluster,
+		NutanixMachine:  ntxMachine,
+		NutanixClient:   v3Client,
+		ConvergedClient: convergedClient,
+		Datastore:       map[string]*string{},
 	}
 
 	defer func() {
@@ -303,13 +320,18 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (reconcile.Result, error) {
 	ctx := rctx.Context
 	log := ctrl.LoggerFrom(ctx)
-	v3Client := rctx.NutanixClient
+	convergedClient := rctx.ConvergedClient
 	vmName := rctx.Machine.Name
 	log.Info(fmt.Sprintf("Handling deletion of VM: %s", vmName))
-	conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, capiv1.DeletingReason, capiv1.ConditionSeverityInfo, "")
-	vmUUID, err := GetVMUUID(rctx.NutanixMachine)
+	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, capiv1beta1.DeletingReason, capiv1beta1.ConditionSeverityInfo, "")
+	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+		Type:   string(infrav1.VMProvisionedCondition),
+		Status: metav1.ConditionFalse,
+		Reason: capiv1beta1.DeletingReason,
+	})
+	vmUUID, err := GetVMUUID(rctx.Machine, rctx.NutanixMachine)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to get VM UUID during delete: %v", err)
+		errorMsg := fmt.Errorf("failed to get VM UUID during delete: %w", err)
 		log.Error(errorMsg, "failed to delete VM")
 		return reconcile.Result{}, errorMsg
 	}
@@ -323,11 +345,17 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 		return reconcile.Result{}, nil
 	}
 
-	vm, err := FindVMByUUID(ctx, v3Client, vmUUID)
+	vm, err := FindVMByUUID(ctx, convergedClient, vmUUID)
 	if err != nil {
-		errorMsg := fmt.Errorf("error finding VM %s with UUID %s: %v", vmName, vmUUID, err)
+		errorMsg := fmt.Errorf("error finding VM %s with UUID %s: %w", vmName, vmUUID, err)
 		log.Error(errorMsg, "error finding VM")
-		conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1.ConditionSeverityWarning, "%s", errorMsg.Error())
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1beta1.ConditionSeverityWarning, "%s", errorMsg.Error())
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.VMProvisionedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.DeletionFailed,
+			Message: errorMsg.Error(),
+		})
 		return reconcile.Result{}, errorMsg
 	}
 
@@ -344,49 +372,50 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 	// Now, we create VMs with the same name as the Machine name in line with other CAPI providers.
 	// This check is to ensure that we are deleting the correct VM for both cases as older CAPX VMs
 	// will have the NutanixMachine name as the VM name.
-	if *vm.Spec.Name != vmName && *vm.Spec.Name != rctx.NutanixMachine.Name {
-		return reconcile.Result{}, fmt.Errorf("found VM with UUID %s but name %s did not match Machine name %s or NutanixMachineName %s", vmUUID, *vm.Spec.Name, vmName, rctx.NutanixMachine.Name)
+	if *vm.Name != vmName && *vm.Name != rctx.NutanixMachine.Name {
+		return reconcile.Result{}, fmt.Errorf("found VM with UUID %s but name %s did not match Machine name %s or NutanixMachineName %s", vmUUID, *vm.Name, vmName, rctx.NutanixMachine.Name)
 	}
 
-	log.V(1).Info(fmt.Sprintf("VM %s with UUID %s was found.", *vm.Spec.Name, vmUUID))
-	lastTaskUUID, err := GetTaskUUIDFromVM(vm)
+	log.V(1).Info(fmt.Sprintf("Found VM %s with UUID %s.", *vm.Name, vmUUID))
+
+	taskInProgress, err := VmHasTaskInProgress(ctx, convergedClient, vmUUID)
 	if err != nil {
-		errorMsg := fmt.Errorf("error occurred fetching task UUID from VM: %v", err)
-		log.Error(errorMsg, "error fetching task UUID")
-		conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1.ConditionSeverityWarning, "%s", errorMsg.Error())
+		errorMsg := fmt.Errorf("error occurred while fetching running task from VM: %w", err)
+		log.Error(errorMsg, "error fetching running task from VM")
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1beta1.ConditionSeverityWarning, "%s", errorMsg.Error())
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.VMProvisionedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.DeletionFailed,
+			Message: errorMsg.Error(),
+		})
 		return reconcile.Result{}, errorMsg
 	}
-
-	if lastTaskUUID != "" {
-		log.Info(fmt.Sprintf("checking if VM %s with UUID %s has in progress tasks", vmName, vmUUID))
-		taskInProgress, err := HasTaskInProgress(ctx, rctx.NutanixClient, lastTaskUUID)
-		if err != nil {
-			log.Error(err, fmt.Sprintf("error occurred while checking task %s for VM %s. Trying to delete VM", lastTaskUUID, vmName))
-		}
-		if taskInProgress {
-			log.Info(fmt.Sprintf("VM %s task with UUID %s still in progress. Requeuing", vmName, vmUUID))
-			return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
-		}
-		log.V(1).Info(fmt.Sprintf("no running tasks anymore... Initiating delete for VM %s with UUID %s", vmName, vmUUID))
+	if taskInProgress {
+		log.Info(fmt.Sprintf("VM %s has tasks in progress. Requeuing", vmName))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
 	} else {
-		log.V(1).Info(fmt.Sprintf("no task UUID found on VM %s. Starting delete.", vmName))
+		log.V(1).Info(fmt.Sprintf("no running tasks anymore... Initiating delete for VM %s with UUID %s", vmName, vmUUID))
 	}
 
 	var vgDetachNeeded bool
-	if vm.Spec.Resources != nil && vm.Spec.Resources.DiskList != nil {
-		for _, disk := range vm.Spec.Resources.DiskList {
-			if disk.VolumeGroupReference != nil {
-				vgDetachNeeded = true
-				break
-			}
+	for _, disk := range vm.Disks {
+		if isBackedByVolumeGroupReference(&disk) {
+			vgDetachNeeded = true
+			break
 		}
 	}
-
 	if vgDetachNeeded {
-		if err := r.detachVolumeGroups(rctx, vmName, vmUUID, vm.Spec.Resources.DiskList); err != nil {
-			err := fmt.Errorf("failed to detach volume groups from VM %s with UUID %s: %v", vmName, vmUUID, err)
+		if err := r.detachVolumeGroups(rctx, vmName, vmUUID, vm.Disks); err != nil {
+			err := fmt.Errorf("failed to detach volume groups from VM %s with UUID %s: %w", vmName, vmUUID, err)
 			log.Error(err, "failed to detach volume groups from VM")
-			conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.VolumeGroupDetachFailed, capiv1.ConditionSeverityWarning, "%s", err.Error())
+			v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.VolumeGroupDetachFailed, capiv1beta1.ConditionSeverityWarning, "%s", err.Error())
+			v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+				Type:    string(infrav1.VMProvisionedCondition),
+				Status:  metav1.ConditionFalse,
+				Reason:  infrav1.VolumeGroupDetachFailed,
+				Message: err.Error(),
+			})
 
 			return reconcile.Result{}, err
 		}
@@ -398,11 +427,17 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 	}
 
 	// Delete the VM since the VM was found (err was nil)
-	deleteTaskUUID, err := DeleteVM(ctx, v3Client, vmName, vmUUID)
+	deleteTaskUUID, err := DeleteVM(ctx, convergedClient, vmName, vmUUID)
 	if err != nil {
-		err := fmt.Errorf("failed to delete VM %s with UUID %s: %v", vmName, vmUUID, err)
+		err := fmt.Errorf("failed to delete VM %s with UUID %s: %w", vmName, vmUUID, err)
 		log.Error(err, "failed to delete VM")
-		conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1.ConditionSeverityWarning, "%s", err.Error())
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1beta1.ConditionSeverityWarning, "%s", err.Error())
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.VMProvisionedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.DeletionFailed,
+			Message: err.Error(),
+		})
 
 		return reconcile.Result{}, err
 	}
@@ -410,16 +445,10 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 	return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
 }
 
-func (r *NutanixMachineReconciler) detachVolumeGroups(rctx *nctx.MachineContext, vmName string, vmUUID string, vmDiskList []*prismclientv3.VMDisk) error {
-	v4Client, err := getPrismCentralV4ClientForCluster(rctx.Context, rctx.NutanixCluster, r.SecretInformer, r.ConfigMapInformer)
-	if err != nil {
-		return fmt.Errorf("error occurred while fetching Prism Central v4 client: %w", err)
-	}
-
-	if err := detachVolumeGroupsFromVM(rctx.Context, v4Client, vmName, vmUUID, vmDiskList); err != nil {
+func (r *NutanixMachineReconciler) detachVolumeGroups(rctx *nctx.MachineContext, vmName string, vmUUID string, vmDiskList []vmmconfig.Disk) error {
+	if err := detachVolumeGroupsFromVM(rctx.Context, rctx.ConvergedClient, vmName, vmUUID, vmDiskList); err != nil {
 		return fmt.Errorf("failed to detach volume groups from VM %s with UUID %s: %w", vmName, vmUUID, err)
 	}
-
 	return nil
 }
 
@@ -440,44 +469,39 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 
 	log.V(1).Info(fmt.Sprintf("Checking current machine status for machine %s: Status %+v Spec %+v", rctx.NutanixMachine.Name, rctx.NutanixMachine.Status, rctx.NutanixMachine.Spec))
 	if rctx.NutanixMachine.Status.Ready {
-		if !rctx.Machine.Status.InfrastructureReady || rctx.Machine.Spec.ProviderID == nil {
+		infraReady := rctx.Cluster.Status.Initialization.InfrastructureProvisioned != nil && *rctx.Cluster.Status.Initialization.InfrastructureProvisioned
+		if !infraReady || rctx.Machine.Spec.ProviderID == "" {
 			log.Info("The NutanixMachine is ready, wait for the owner Machine's update.")
 			return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 		log.Info(fmt.Sprintf("The NutanixMachine is ready, providerID: %s", rctx.NutanixMachine.Spec.ProviderID))
+
+		// Sync VmUUID with SystemUUID if they differ
+		if err := r.syncVmUUID(rctx, rctx.NutanixMachine.Status.VmUUID); err != nil {
+			log.Error(err, "Failed to sync VmUUID with SystemUUID")
+			return reconcile.Result{}, err
+		}
 
 		return reconcile.Result{}, nil
 	}
 
 	// Make sure Cluster.Status.InfrastructureReady is true
 	log.Info("Checking if cluster infrastructure is ready")
-	if !rctx.Cluster.Status.InfrastructureReady {
+	infraReady := rctx.Cluster.Status.Initialization.InfrastructureProvisioned != nil && *rctx.Cluster.Status.Initialization.InfrastructureProvisioned
+	if !infraReady {
 		log.Info("The cluster infrastructure is not ready yet")
-		conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.ClusterInfrastructureNotReady, capiv1.ConditionSeverityInfo, "")
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.ClusterInfrastructureNotReady, capiv1beta1.ConditionSeverityInfo, "")
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:   string(infrav1.VMProvisionedCondition),
+			Status: metav1.ConditionFalse,
+			Reason: infrav1.ClusterInfrastructureNotReady,
+		})
 		return reconcile.Result{}, nil
 	}
 
 	// Make sure bootstrap data is available and populated.
-	if rctx.NutanixMachine.Spec.BootstrapRef == nil {
-		if rctx.Machine.Spec.Bootstrap.DataSecretName == nil {
-			if !nctx.IsControlPlaneMachine(rctx.NutanixMachine) &&
-				!conditions.IsTrue(rctx.Cluster, capiv1.ControlPlaneInitializedCondition) {
-				log.Info("Waiting for the control plane to be initialized")
-				conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.ControlplaneNotInitialized, capiv1.ConditionSeverityInfo, "")
-			} else {
-				conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.BootstrapDataNotReady, capiv1.ConditionSeverityInfo, "")
-				log.Info("Waiting for bootstrap data to be available")
-			}
-			return reconcile.Result{}, nil
-		}
-
-		rctx.NutanixMachine.Spec.BootstrapRef = &corev1.ObjectReference{
-			APIVersion: "v1",
-			Kind:       "Secret",
-			Name:       *rctx.Machine.Spec.Bootstrap.DataSecretName,
-			Namespace:  rctx.Machine.Namespace,
-		}
-		log.V(1).Info(fmt.Sprintf("Added the spec.bootstrapRef to NutanixMachine object: %v", rctx.NutanixMachine.Spec.BootstrapRef))
+	if ready := r.ensureBootstrapRef(rctx); !ready {
+		return reconcile.Result{}, nil
 	}
 
 	// Create or get existing VM
@@ -486,8 +510,28 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 		log.Error(err, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
 		return reconcile.Result{}, err
 	}
-	log.V(1).Info(fmt.Sprintf("Found VM with name: %s, vmUUID: %s", rctx.Machine.Name, *vm.Metadata.UUID))
-	rctx.NutanixMachine.Status.VmUUID = *vm.Metadata.UUID
+	log.V(1).Info(fmt.Sprintf("Found VM with name: %s, vmUUID: %s", rctx.Machine.Name, *vm.ExtId))
+
+	// API errors are retried on the next loop without blocking VM provisioning progress.
+	if err := r.addCustomAttributes(rctx, vm); err != nil {
+		log.Error(err, fmt.Sprintf("Failed to add custom attributes to VM %s.", rctx.Machine.Name))
+		return reconcile.Result{}, err
+	}
+
+	// Power-on is an explicit reconcile step after VM discovery/creation.
+	if vm.PowerState == nil || *vm.PowerState != vmmconfig.POWERSTATE_ON {
+		vm, err = r.powerOnVM(rctx, *vm.ExtId, rctx.Machine.Name)
+		if err != nil {
+			log.Error(err, fmt.Sprintf("Failed to power on VM %s.", rctx.Machine.Name))
+			return reconcile.Result{}, err
+		}
+	}
+
+	// Set and sync VmUUID with SystemUUID to ensure consistency
+	if err := r.syncVmUUID(rctx, *vm.ExtId); err != nil {
+		log.Error(err, "Failed to sync VmUUID")
+		return reconcile.Result{}, err
+	}
 
 	// Set the NutanixMachine.status.failureDomain if the Machine is created with failureDomain
 	if err = r.checkFailureDomainStatus(rctx); err != nil {
@@ -497,22 +541,32 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 
 	log.V(1).Info(fmt.Sprintf("Patching machine post creation vmUUID: %s", rctx.NutanixMachine.Status.VmUUID))
 	if err := r.patchMachine(rctx); err != nil {
-		errorMsg := fmt.Errorf("failed to patch NutanixMachine %s after creation. %v", rctx.NutanixMachine.Name, err)
+		errorMsg := fmt.Errorf("failed to patch NutanixMachine %s after creation: %w", rctx.NutanixMachine.Name, err)
 		log.Error(errorMsg, "failed to patch")
 		return reconcile.Result{}, errorMsg
 	}
 
 	log.Info(fmt.Sprintf("Assigning IP addresses to VM with name: %s, vmUUID: %s", rctx.NutanixMachine.Name, rctx.NutanixMachine.Status.VmUUID))
 	if err := r.assignAddressesToMachine(rctx, vm); err != nil {
-		errorMsg := fmt.Errorf("failed to assign addresses to VM %s with UUID %s...: %v", rctx.Machine.Name, rctx.NutanixMachine.Status.VmUUID, err)
+		errorMsg := fmt.Errorf("failed to assign addresses to VM %s with UUID %s: %w", rctx.Machine.Name, rctx.NutanixMachine.Status.VmUUID, err)
 		log.Error(errorMsg, "failed to assign addresses")
-		conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMAddressesAssignedCondition, infrav1.VMAddressesFailed, capiv1.ConditionSeverityError, "%s", err.Error())
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMAddressesAssignedCondition, infrav1.VMAddressesFailed, capiv1beta1.ConditionSeverityError, "%s", err.Error())
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.VMAddressesAssignedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.VMAddressesFailed,
+			Message: err.Error(),
+		})
 		return reconcile.Result{}, errorMsg
 	}
 
-	conditions.MarkTrue(rctx.NutanixMachine, infrav1.VMAddressesAssignedCondition)
-	// Update the NutanixMachine Spec.ProviderID
-	rctx.NutanixMachine.Spec.ProviderID = GenerateProviderID(rctx.NutanixMachine.Status.VmUUID)
+	v1beta1conditions.MarkTrue(rctx.NutanixMachine, infrav1.VMAddressesAssignedCondition)
+	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+		Type:   string(infrav1.VMAddressesAssignedCondition),
+		Status: metav1.ConditionTrue,
+		Reason: infrav1.Succeeded,
+	})
+
 	rctx.NutanixMachine.Status.Ready = true
 	log.V(1).Info(fmt.Sprintf("Created VM %s for cluster %s, update NutanixMachine spec.providerID to %s, and machinespec %+v, vmUuid: %s",
 		rctx.Machine.Name, rctx.NutanixCluster.Name, rctx.NutanixMachine.Spec.ProviderID,
@@ -520,13 +574,84 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	return reconcile.Result{}, nil
 }
 
+// ensureBootstrapRef checks that the bootstrap data reference is populated on
+// the NutanixMachine. Returns true when the ref is ready and reconciliation
+// can proceed, or false when the caller should return early and wait.
+func (r *NutanixMachineReconciler) ensureBootstrapRef(rctx *nctx.MachineContext) bool {
+	log := ctrl.LoggerFrom(rctx.Context)
+
+	if rctx.NutanixMachine.Spec.BootstrapRef != nil {
+		return true
+	}
+
+	if rctx.Machine.Spec.Bootstrap.DataSecretName == nil {
+		controlPlaneInitialized := rctx.Cluster.Status.Initialization.ControlPlaneInitialized != nil && *rctx.Cluster.Status.Initialization.ControlPlaneInitialized
+		if !nctx.IsControlPlaneMachine(rctx.NutanixMachine) && !controlPlaneInitialized {
+			log.Info("Waiting for the control plane to be initialized")
+			v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.ControlplaneNotInitialized, capiv1beta1.ConditionSeverityInfo, "")
+			v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+				Type:   string(infrav1.VMProvisionedCondition),
+				Status: metav1.ConditionFalse,
+				Reason: infrav1.ControlplaneNotInitialized,
+			})
+		} else {
+			v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.BootstrapDataNotReady, capiv1beta1.ConditionSeverityInfo, "")
+			v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+				Type:   string(infrav1.VMProvisionedCondition),
+				Status: metav1.ConditionFalse,
+				Reason: infrav1.BootstrapDataNotReady,
+			})
+			log.Info("Waiting for bootstrap data to be available")
+		}
+		return false
+	}
+
+	rctx.NutanixMachine.Spec.BootstrapRef = &corev1.ObjectReference{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Name:       *rctx.Machine.Spec.Bootstrap.DataSecretName,
+		Namespace:  rctx.Machine.Namespace,
+	}
+	log.V(1).Info(fmt.Sprintf("Added the spec.bootstrapRef to NutanixMachine object: %v", rctx.NutanixMachine.Spec.BootstrapRef))
+	return true
+}
+
+// syncVmUUID sets and synchronizes the NutanixMachine.Status.VmUUID with Machine.Status.NodeInfo.SystemUUID
+// if available. The SystemUUID from the CAPI Machine is the source of truth as it comes from the actual node.
+// If SystemUUID is not available, it falls back to using the provided vmExtId.
+func (r *NutanixMachineReconciler) syncVmUUID(rctx *nctx.MachineContext, vmExtId string) error {
+	log := ctrl.LoggerFrom(rctx.Context)
+
+	targetUUID := vmExtId
+	if rctx.Machine.Status.NodeInfo != nil && rctx.Machine.Status.NodeInfo.SystemUUID != "" {
+		systemUUID := rctx.Machine.Status.NodeInfo.SystemUUID
+		if _, err := uuid.Parse(systemUUID); err != nil {
+			log.Error(err, fmt.Sprintf("Machine.Status.NodeInfo.SystemUUID is not a valid UUID: %s, falling back to vmExtId", systemUUID))
+		} else {
+			targetUUID = systemUUID
+		}
+	}
+
+	// Update and patch if needed
+	if rctx.NutanixMachine.Status.VmUUID != targetUUID {
+		rctx.NutanixMachine.Status.VmUUID = targetUUID
+		log.Info("Updated NutanixMachine VmUUID status", "vmUUID", targetUUID)
+
+		if err := r.patchMachine(rctx); err != nil {
+			return fmt.Errorf("failed to patch NutanixMachine %s after setting VmUUID from %s: %w", rctx.NutanixMachine.Name, targetUUID, err)
+		}
+	}
+
+	return nil
+}
+
 // checkFailureDomainStatus checks and sets the NutanixMachine.status.failureDomain if necessary
 func (r *NutanixMachineReconciler) checkFailureDomainStatus(rctx *nctx.MachineContext) error {
-	if rctx.Machine.Spec.FailureDomain == nil || *rctx.Machine.Spec.FailureDomain == "" {
+	if rctx.Machine.Spec.FailureDomain == "" {
 		return nil
 	}
 
-	fd := *rctx.Machine.Spec.FailureDomain
+	fd := rctx.Machine.Spec.FailureDomain
 	// Fetch the referent failure domain object
 	fdSpec, err := r.getFailureDomainSpec(rctx, fd)
 	if err != nil {
@@ -560,7 +685,7 @@ func (r *NutanixMachineReconciler) checkFailureDomainStatus(rctx *nctx.MachineCo
 	if len(errMessages) > 0 {
 		return fmt.Errorf(
 			"the NutanixMachine is not consistent with the referenced NutanixFailureDomain %q: %s",
-			*rctx.Machine.Spec.FailureDomain,
+			rctx.Machine.Spec.FailureDomain,
 			strings.Join(errMessages, "; "),
 		)
 	}
@@ -572,10 +697,21 @@ func (r *NutanixMachineReconciler) checkFailureDomainStatus(rctx *nctx.MachineCo
 }
 
 func (r *NutanixMachineReconciler) getFailureDomainSpec(rctx *nctx.MachineContext, fdName string) (*infrav1.NutanixFailureDomainSpec, error) {
+	failureDomainName := rctx.Machine.Spec.FailureDomain
+
+	// handling the NutanixMetro failure domain
+	if isNutanixMetroFailureDomain(failureDomainName) {
+		return r.getMetroFailureDomainSpec(rctx, failureDomainName[len(metroFailureDomainPrefix):])
+	}
+
+	// handling the NutanixMetroSite failure domain
+	if isNutanixMetroSiteFailureDomain(failureDomainName) {
+		return r.getMetroSiteFailureDomainSpec(rctx, failureDomainName[len(metroSiteFailureDomainPrefix):])
+	}
+
 	// TODO: @faiq -- to handle the legacy failure domains this function checks to see if fdName
 	// is present in the legacy embedded field. if it is, we return a "dummy" spec for the new failure domain
 	// CR with the subnets and cluster info
-	failureDomainName := *rctx.Machine.Spec.FailureDomain
 	if rctx.NutanixCluster != nil && len(rctx.NutanixCluster.Spec.FailureDomains) > 0 { //nolint:staticcheck // this handles old field
 		failureDomain := GetLegacyFailureDomainFromNutanixCluster(failureDomainName, rctx.NutanixCluster)
 		if failureDomain != nil {
@@ -599,15 +735,20 @@ func (r *NutanixMachineReconciler) getFailureDomainSpec(rctx *nctx.MachineContex
 }
 
 func (r *NutanixMachineReconciler) validateFailureDomainSpec(rctx *nctx.MachineContext, fdSpec *infrav1.NutanixFailureDomainSpec) error {
-	// Validate the failure domain configuration
+	// Validate the failure domain configuration. Resolve the PE in a single call so we avoid a
+	// redundant List(by name)+Get(by UUID) round trip when only the PE name is provided.
 	pe := fdSpec.PrismElementCluster
-	peUUID, err := GetPEUUID(rctx.Context, rctx.NutanixClient, pe.Name, pe.UUID)
+	peCluster, err := GetPEClusterByIdentifier(rctx.Context, rctx.ConvergedClient, pe.Name, pe.UUID)
 	if err != nil {
 		return err
 	}
+	peUUID := ptr.Deref(peCluster.ExtId, "")
+	if peCluster.Config == nil || peCluster.Config.IsAvailable == nil || !*peCluster.Config.IsAvailable {
+		return fmt.Errorf("the PE cluster %s is not available", ptr.Deref(peCluster.Name, peUUID))
+	}
 
 	subnets := fdSpec.Subnets
-	_, err = GetSubnetUUIDList(rctx.Context, rctx.NutanixClient, subnets, peUUID)
+	_, err = GetSubnetUUIDList(rctx.Context, rctx.ConvergedClient, subnets, peUUID)
 	if err != nil {
 		return err
 	}
@@ -615,14 +756,375 @@ func (r *NutanixMachineReconciler) validateFailureDomainSpec(rctx *nctx.MachineC
 	return nil
 }
 
+// getMetroFailureDomainSpec resolves a NutanixMetro failure domain to one of its two referenced
+// NutanixFailureDomains, validating PE availability and deterministically selecting the preferred one
+// via computeMetroPlacementIndex (greedy least-count, per-nodepool balancing).
+func (r *NutanixMachineReconciler) getMetroFailureDomainSpec(rctx *nctx.MachineContext, metroName string) (*infrav1.NutanixFailureDomainSpec, error) {
+	log := ctrl.LoggerFrom(rctx.Context)
+	namespace := rctx.Machine.Namespace
+
+	// Fetch the NutanixMetro and its referenced NutanixFailureDomain CRs
+	metroObj, err := getNutanixMetroObject(rctx.Context, r.Client, metroName, namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	// When the NutanixMachine's label "metro.nutanix.com/native-failuredomain" is set
+	nativeFdName := ""
+	if nativeFd, ok := rctx.NutanixMachine.Labels[metroNativeFailureDomainLabelKey]; ok {
+		nativeFdName = nativeFd
+	}
+
+	fdCount := len(metroObj.Spec.FailureDomains)
+	fdObjs := make([]*infrav1.NutanixFailureDomain, fdCount)
+	for i, fdRef := range metroObj.Spec.FailureDomains {
+		fdObj, err := getNutanixFailureDomainObject(rctx.Context, r.Client, fdRef.Name, namespace)
+		if err != nil {
+			return nil, err
+		}
+
+		// return the failureDomain spec if it is the native-failuredomain. The placement was already
+		// decided on a previous reconcile, but we must still repopulate the reconcile Datastore
+		// (preferred failureDomain + PE) so a VM (re)created on this reconcile still receives its
+		// vHADomain category and metro custom attributes.
+		if nativeFdName == fdObj.Name {
+			r.storeMetroPlacementSelection(rctx, fdObj)
+			return &fdObj.Spec, nil
+		}
+
+		fdObjs[i] = fdObj
+	}
+
+	if fdCount == 0 {
+		return nil, fmt.Errorf("the NutanixMetro %s has no failureDomains", metroName)
+	}
+
+	// Round-robin: deterministically select the failureDomain for this machine, the other is the
+	// remaining. The selection balances placement across failureDomains and is concurrency-safe
+	// without serializing reconciles (see computeMetroPlacementIndex).
+	idx, err := r.computeMetroPlacementIndex(rctx, fdObjs)
+	if err != nil {
+		return nil, err
+	}
+
+	var selectedFd, remainingFd *infrav1.NutanixFailureDomain
+	for i, fdObj := range fdObjs {
+		if i == idx {
+			selectedFd = fdObj
+		} else {
+			remainingFd = fdObj
+		}
+	}
+
+	if err = r.validateFailureDomainSpec(rctx, &selectedFd.Spec); err != nil {
+		log.Error(err, fmt.Sprintf("The selected failureDomain %s failed at validation. Try with the other failureDomain.", selectedFd.Name))
+
+		if remainingFd == nil {
+			return nil, err
+		}
+		if err = r.validateFailureDomainSpec(rctx, &remainingFd.Spec); err != nil {
+			log.Error(err, fmt.Sprintf("Both failureDomains of the NutanixMetro %s failed at validation.", metroName))
+			return nil, err
+		}
+		selectedFd = remainingFd
+	}
+
+	r.storeMetroPlacementSelection(rctx, selectedFd)
+
+	return &selectedFd.Spec, nil
+}
+
+// getMetroSiteFailureDomainSpec resolves a NutanixMetroSite failure domain to its preferred
+// NutanixFailureDomain (falling back to the other on validation failure).
+func (r *NutanixMachineReconciler) getMetroSiteFailureDomainSpec(rctx *nctx.MachineContext, metrositeName string) (*infrav1.NutanixFailureDomainSpec, error) {
+	log := ctrl.LoggerFrom(rctx.Context)
+	namespace := rctx.Machine.Namespace
+
+	// Fetch the NutanixMetroSite and its referenced NutanixMetro and NutanixFailureDomain CRs
+	metrositeObj, err := getNutanixMetroSiteObject(rctx.Context, r.Client, metrositeName, namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	metroObj, err := getNutanixMetroObject(rctx.Context, r.Client, metrositeObj.Spec.MetroRef.Name, namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	// Keep the MetroSite's groupNameLabel in the context Datastore. This must happen before the
+	// native-failuredomain early-return below so a VM (re)created on a later reconcile still gets the
+	// metro node-group custom attribute.
+	if metrositeObj.Spec.GroupNameLabel != nil && *metrositeObj.Spec.GroupNameLabel != "" {
+		if rctx.Datastore == nil {
+			rctx.Datastore = map[string]*string{}
+		}
+		rctx.Datastore[nctx.MetroNodeGroupNameLabel] = metrositeObj.Spec.GroupNameLabel
+	}
+
+	// When the NutanixMachine's label "metro.nutanix.com/native-failuredomain" is set
+	nativeFdName := ""
+	if nativeFd, ok := rctx.NutanixMachine.Labels[metroNativeFailureDomainLabelKey]; ok {
+		nativeFdName = nativeFd
+	}
+
+	var selectedFd, remainingFd *infrav1.NutanixFailureDomain
+	for _, fdRef := range metroObj.Spec.FailureDomains {
+		fdObj, err := getNutanixFailureDomainObject(rctx.Context, r.Client, fdRef.Name, namespace)
+		if err != nil {
+			return nil, err
+		}
+
+		// return the failureDomain spec if it is the native-failuredomain
+		if nativeFdName == fdObj.Name {
+			r.storeMetroPlacementSelection(rctx, fdObj)
+			return &fdObj.Spec, nil
+		}
+
+		if fdObj.Name == metrositeObj.Spec.PreferredFailureDomain.Name {
+			selectedFd = fdObj
+		} else {
+			remainingFd = fdObj
+		}
+	}
+
+	if selectedFd == nil {
+		return nil, fmt.Errorf("the NutanixMetroSite %s preferredFailureDomain %s is not in the NutanixMetro %s failureDomains", metrositeName, metrositeObj.Spec.PreferredFailureDomain.Name, metroObj.Name)
+	}
+
+	// The selected is the preferred failureDomain. Only when it failed at validation, try the remaining one.
+	if err = r.validateFailureDomainSpec(rctx, &selectedFd.Spec); err != nil {
+		log.Error(err, fmt.Sprintf("The preferred failureDomain %s failed at validation. Try with the other failureDomain.", selectedFd.Name))
+
+		if remainingFd == nil {
+			return nil, err
+		}
+		if err = r.validateFailureDomainSpec(rctx, &remainingFd.Spec); err != nil {
+			log.Error(err, fmt.Sprintf("Both failureDomains of the NutanixMetro %s failed at validation.", metroObj.Name))
+			return nil, err
+		}
+		selectedFd = remainingFd
+	}
+
+	r.storeMetroPlacementSelection(rctx, selectedFd)
+
+	return &selectedFd.Spec, nil
+}
+
+// computeMetroPlacementIndex deterministically selects, for the machine being reconciled, the index
+// into fdObjs (the metro's failureDomains) on which it should be placed. It balances placement
+// without serializing reconciles (no concurrentReconciles=1) and without a name hash.
+//
+// Why it is concurrency-safe: every machine's NutanixMachine object already exists before its
+// reconcile runs, so all concurrent reconciles enumerate the same set of siblings, sort the
+// not-yet-placed ("pending") machines by name, and run the identical greedy least-count simulation.
+// Each machine therefore lands in a distinct, balanced slot regardless of reconcile interleaving.
+//
+//   - balancing is scoped to the machine's group (MachineSet, then MachineDeployment, then
+//     MachinePool, or the control plane; see metroPlacementGroupKey), so each group is spread evenly
+//     across the metro's failureDomains independently of the others. MachineSet is preferred over
+//     MachineDeployment so a surge-first rolling upgrade balances the new generation independently of
+//     the old one still being torn down (otherwise ties skew the new generation, e.g. 3-1).
+//   - already-placed machines (carry the native-failuredomain label) seed per-FD counts, so the
+//     result self-heals after uneven scale-downs.
+//   - terminating machines are skipped so in-flight scale-downs free up their slot.
+//   - the sibling list is read uncached (APIReader) so a lagging informer cache cannot make two
+//     machines pick the same slot.
+//
+// Ties (equal counts) are broken by failureDomain order in fdObjs.
+func (r *NutanixMachineReconciler) computeMetroPlacementIndex(rctx *nctx.MachineContext, fdObjs []*infrav1.NutanixFailureDomain) (int, error) {
+	fdIndex := make(map[string]int, len(fdObjs))
+	for i, fdObj := range fdObjs {
+		fdIndex[fdObj.Name] = i
+	}
+	counts := make([]int, len(fdObjs))
+
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+
+	// Resolve the nodepool of the machine being reconciled and map every sibling NutanixMachine to
+	// its nodepool via the owning CAPI Machine (the authoritative carrier of the nodepool labels).
+	groupKey := ""
+	if rctx.Machine != nil {
+		groupKey = metroPlacementGroupKey(rctx.Machine.Labels)
+	}
+	nmGroupKeys, err := r.metroMachineGroupKeys(rctx, reader)
+	if err != nil {
+		return 0, err
+	}
+
+	// NutanixMachines do not carry CAPI's nodepool labels (those live on the owning CAPI Machine),
+	// so we cannot filter them server-side by nodepool. We list them cluster-scoped and restrict to
+	// the current nodepool in-memory via nmGroupKeys (already filtered to the nodepool above).
+	machineList := &infrav1.NutanixMachineList{}
+	if err := reader.List(rctx.Context, machineList,
+		client.InNamespace(rctx.NutanixCluster.Namespace),
+		client.MatchingLabels{capiv1beta2.ClusterNameLabel: rctx.Cluster.Name},
+	); err != nil {
+		return 0, err
+	}
+
+	pending := make([]string, 0, len(machineList.Items))
+	for i := range machineList.Items {
+		nm := &machineList.Items[i]
+		// only balance within the same nodepool (when the current machine's nodepool is known)
+		if groupKey != "" && nm.Name != rctx.NutanixMachine.Name && nmGroupKeys[nm.Name] != groupKey {
+			continue
+		}
+		// skip machines being deleted so the balancer reacts to in-flight scale-downs
+		if !nm.DeletionTimestamp.IsZero() && nm.Name != rctx.NutanixMachine.Name {
+			continue
+		}
+		if fdName, ok := nm.Labels[metroNativeFailureDomainLabelKey]; ok {
+			if idx, tracked := fdIndex[fdName]; tracked {
+				counts[idx]++
+			}
+			continue
+		}
+		pending = append(pending, nm.Name)
+	}
+	// Ensure the machine being reconciled participates even if the list does not include it yet.
+	if !slices.Contains(pending, rctx.NutanixMachine.Name) {
+		pending = append(pending, rctx.NutanixMachine.Name)
+	}
+	slices.Sort(pending)
+
+	// Greedy least-count assignment over pending machines in name order; the slot computed when we
+	// reach this machine is its placement. Ties resolve to the lowest failureDomain index.
+	for _, name := range pending {
+		idx := 0
+		minCount := -1
+		for i, c := range counts {
+			if minCount < 0 || c < minCount {
+				minCount = c
+				idx = i
+			}
+		}
+		if name == rctx.NutanixMachine.Name {
+			return idx, nil
+		}
+		counts[idx]++
+	}
+
+	return 0, nil
+}
+
+// metroPlacementGroupOwnerLabels is the ordered list of CAPI owner labels used to attribute a machine
+// to a balancing group, most specific first.
+//
+// MachineSet is intentionally preferred over MachineDeployment: during a surge-first rolling upgrade
+// (the default MachineDeployment strategy, maxSurge=1/maxUnavailable=0) the replacement machine is
+// created before the machine it supersedes is deleted. If we balanced by MachineDeployment, the
+// not-yet-deleted old machines would keep the per-FD counts looking balanced and ties would keep
+// resolving to the first FD, skewing the new generation (e.g. 3-1 instead of 2-2). Each rollout
+// generation is its own MachineSet (distinct name), so scoping to MachineSet lets the new generation
+// balance independently of the old one being torn down. In steady state a MachineDeployment has
+// exactly one MachineSet, so this is equivalent to MachineDeployment scoping.
+var metroPlacementGroupOwnerLabels = []string{
+	capiv1beta2.MachineSetNameLabel,
+	capiv1beta2.MachineDeploymentNameLabel,
+	capiv1beta2.MachinePoolNameLabel,
+}
+
+// metroPlacementGroupLabel returns the single owner label (key, value) that identifies the balancing
+// group a machine belongs to, most specific first (see metroPlacementGroupOwnerLabels), falling back
+// to the control-plane label (whose value is conventionally empty). ok is false when the machine
+// cannot be attributed to any group.
+func metroPlacementGroupLabel(labels map[string]string) (key, value string, ok bool) {
+	for _, k := range metroPlacementGroupOwnerLabels {
+		if v, present := labels[k]; present && v != "" {
+			return k, v, true
+		}
+	}
+	if v, present := labels[capiv1beta2.MachineControlPlaneLabel]; present {
+		return capiv1beta2.MachineControlPlaneLabel, v, true
+	}
+	return "", "", false
+}
+
+// metroPlacementGroupKey returns a stable string key identifying the machine's balancing group. Metro
+// placement balances within a group rather than across the whole cluster. An empty string means the
+// machine could not be attributed to a group (it is then balanced cluster-wide, preserving prior
+// behavior).
+func metroPlacementGroupKey(labels map[string]string) string {
+	key, value, ok := metroPlacementGroupLabel(labels)
+	switch {
+	case !ok:
+		return ""
+	case value == "": // e.g. the control-plane label carries no value
+		return key
+	default:
+		return key + "=" + value
+	}
+}
+
+// metroPlacementGroupSelector returns the single label that scopes a List to the machine's balancing
+// group. The second return value is false when the machine cannot be attributed to a group, in which
+// case callers should fall back to a cluster-wide List.
+func metroPlacementGroupSelector(labels map[string]string) (client.MatchingLabels, bool) {
+	key, value, ok := metroPlacementGroupLabel(labels)
+	if !ok {
+		return nil, false
+	}
+	return client.MatchingLabels{key: value}, true
+}
+
+// metroMachineGroupKeys maps each NutanixMachine name to its nodepool key, resolved via the owning
+// CAPI Machine (which carries the nodepool labels). The NutanixMachine name equals the Machine's
+// infrastructureRef name. When the machine being reconciled is attributed to a nodepool, the CAPI
+// Machine List is filtered server-side to that nodepool so we only fetch the siblings we actually
+// balance against; otherwise we fall back to listing the whole cluster.
+func (r *NutanixMachineReconciler) metroMachineGroupKeys(rctx *nctx.MachineContext, reader client.Reader) (map[string]string, error) {
+	listOpts := []client.ListOption{
+		client.InNamespace(rctx.NutanixCluster.Namespace),
+		client.MatchingLabels{capiv1beta2.ClusterNameLabel: rctx.Cluster.Name},
+	}
+	if rctx.Machine != nil {
+		if selector, ok := metroPlacementGroupSelector(rctx.Machine.Labels); ok {
+			listOpts = append(listOpts, selector)
+		}
+	}
+
+	machineList := &capiv1beta2.MachineList{}
+	if err := reader.List(rctx.Context, machineList, listOpts...); err != nil {
+		return nil, err
+	}
+
+	keys := make(map[string]string, len(machineList.Items))
+	for i := range machineList.Items {
+		m := &machineList.Items[i]
+		if name := m.Spec.InfrastructureRef.Name; name != "" {
+			keys[name] = metroPlacementGroupKey(m.Labels)
+		}
+	}
+	return keys, nil
+}
+
+// storeMetroPlacementSelection records the selected preferred failureDomain and its PE in the
+// reconcile Datastore and on the NutanixMachine labels for Metro/MetroSite VM placement.
+func (r *NutanixMachineReconciler) storeMetroPlacementSelection(rctx *nctx.MachineContext, selectedFd *infrav1.NutanixFailureDomain) {
+	if rctx.Datastore == nil {
+		rctx.Datastore = map[string]*string{}
+	}
+	rctx.Datastore[nctx.MetroPreferredFailureDomainName] = ptr.To(selectedFd.Name)
+	rctx.Datastore[nctx.MetroPreferredPE] = ptr.To(selectedFd.Spec.PrismElementCluster.String())
+
+	if rctx.NutanixMachine.Labels == nil {
+		rctx.NutanixMachine.Labels = map[string]string{}
+	}
+	rctx.NutanixMachine.Labels[metroNativeFailureDomainLabelKey] = selectedFd.Name
+	rctx.NutanixMachine.Labels[metroNativePELabelKey] = selectedFd.Spec.PrismElementCluster.String()
+}
+
 func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineContext) error {
 	log := ctrl.LoggerFrom(rctx.Context)
 	fdName := rctx.Machine.Spec.FailureDomain
-	if fdName != nil && *fdName != "" {
-		log.WithValues("failureDomain", *fdName)
-		fdSpec, err := r.getFailureDomainSpec(rctx, *fdName)
+	if fdName != "" {
+		log.WithValues("failureDomain", fdName)
+		fdSpec, err := r.getFailureDomainSpec(rctx, fdName)
 		if err != nil {
-			log.Error(err, fmt.Sprintf("Failed to get the failure domain %s", *fdName))
+			log.Error(err, fmt.Sprintf("Failed to get the failure domain %s", fdName))
 			return err
 		}
 		if err := r.validateFailureDomainSpec(rctx, fdSpec); err != nil {
@@ -632,8 +1134,8 @@ func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineConte
 		// Update the NutanixMachine machine config based on the failure domain spec
 		rctx.NutanixMachine.Spec.Cluster = fdSpec.PrismElementCluster
 		rctx.NutanixMachine.Spec.Subnets = fdSpec.Subnets
-		rctx.NutanixMachine.Status.FailureDomain = fdName
-		log.Info(fmt.Sprintf("Updated the NutanixMachine %s machine config from the failure domain %s configuration.", rctx.NutanixMachine.Name, *fdName))
+		rctx.NutanixMachine.Status.FailureDomain = &fdName
+		log.Info(fmt.Sprintf("Updated the NutanixMachine %s machine config from the failure domain %s configuration.", rctx.NutanixMachine.Name, fdName))
 	}
 
 	if len(rctx.NutanixMachine.Spec.Subnets) == 0 {
@@ -682,6 +1184,7 @@ func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineConte
 
 func (r *NutanixMachineReconciler) validateDataDisks(dataDisks []infrav1.NutanixMachineVMDisk) error {
 	errors := []error{}
+	usedDeviceIndexByAdapter := make(map[string]map[int32]struct{})
 	for _, disk := range dataDisks {
 
 		if disk.DiskSize.Cmp(minMachineDataDiskSize) < 0 {
@@ -692,6 +1195,20 @@ func (r *NutanixMachineReconciler) validateDataDisks(dataDisks []infrav1.Nutanix
 
 		if disk.DeviceProperties != nil {
 			errors = validateDataDiskDeviceProperties(disk, errors)
+
+			// DeviceIndex 0 means "unspecified" and is auto-assigned later, so we
+			// only detect duplicates for explicitly set non-zero indexes.
+			if disk.DeviceProperties.DeviceIndex != 0 {
+				adapterType := string(disk.DeviceProperties.AdapterType)
+				if _, ok := usedDeviceIndexByAdapter[adapterType]; !ok {
+					usedDeviceIndexByAdapter[adapterType] = make(map[int32]struct{})
+				}
+				if _, ok := usedDeviceIndexByAdapter[adapterType][disk.DeviceProperties.DeviceIndex]; ok {
+					errors = append(errors, fmt.Errorf("index '%d' is already in use", disk.DeviceProperties.DeviceIndex))
+				} else {
+					usedDeviceIndexByAdapter[adapterType][disk.DeviceProperties.DeviceIndex] = struct{}{}
+				}
+			}
 		}
 
 		if disk.DataSource != nil {
@@ -778,26 +1295,48 @@ func validateDataDiskDeviceProperties(disk infrav1.NutanixMachineVMDisk, errors 
 }
 
 // GetOrCreateVM creates a VM and is invoked by the NutanixMachineReconciler
-func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext) (*prismclientv3.VMIntentResponse, error) {
+// setMetroCustomAttributes sets the metro placement customAttributes on the VM
+// for Metro/MetroSite failure domains.
+func setMetroCustomAttributes(rctx *nctx.MachineContext, vm *vmmconfig.Vm) {
+	if isNutanixMetroFailureDomain(rctx.Machine.Spec.FailureDomain) || isNutanixMetroSiteFailureDomain(rctx.Machine.Spec.FailureDomain) {
+		if preferredPE := rctx.Datastore[nctx.MetroPreferredPE]; preferredPE != nil {
+			vm.CustomAttributes = []string{
+				vmCustomAttributePrefix4MetroPreferredPE + *preferredPE,
+			}
+		}
+	}
+	if isNutanixMetroSiteFailureDomain(rctx.Machine.Spec.FailureDomain) {
+		if groupNameLabel := rctx.Datastore[nctx.MetroNodeGroupNameLabel]; groupNameLabel != nil {
+			vm.CustomAttributes = append(vm.CustomAttributes, vmCustomAttributePrefix4MetroNodeGroupNameLabel+*groupNameLabel)
+		}
+	}
+}
+
+func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext) (*vmmconfig.Vm, error) {
 	var err error
-	var vm *prismclientv3.VMIntentResponse
 	ctx := rctx.Context
 	log := ctrl.LoggerFrom(ctx)
 	vmName := rctx.Machine.Name
-	v3Client := rctx.NutanixClient
+	convergedClient := rctx.ConvergedClient
 
 	// Check if the VM already exists
-	vm, err = FindVM(ctx, v3Client, rctx.NutanixMachine, vmName)
+	vmFound, err := FindVM(ctx, convergedClient, rctx.Machine, rctx.NutanixMachine, vmName)
 	if err != nil {
 		log.Error(err, fmt.Sprintf("error occurred finding VM %s by name or uuid", vmName))
 		return nil, err
 	}
 
 	// if VM exists
-	if vm != nil {
-		log.Info(fmt.Sprintf("vm %s found with UUID %s", *vm.Spec.Name, rctx.NutanixMachine.Status.VmUUID))
-		conditions.MarkTrue(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
-		return vm, nil
+	if vmFound != nil {
+		log.Info(fmt.Sprintf("vm %s found with UUID %s", *vmFound.Name, rctx.NutanixMachine.Status.VmUUID))
+
+		v1beta1conditions.MarkTrue(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:   string(infrav1.VMProvisionedCondition),
+			Status: metav1.ConditionTrue,
+			Reason: capiv1beta1.ProvisionedV1Beta2Reason,
+		})
+		return vmFound, nil
 	}
 
 	log.Info(fmt.Sprintf("No existing VM found. Starting creation process of VM %s.", vmName))
@@ -807,6 +1346,14 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext) (*pr
 		return nil, err
 	}
 
+	vm := &vmmconfig.Vm{
+		Name:                  &vmName,
+		MemorySizeBytes:       ptr.To(rctx.NutanixMachine.Spec.MemorySize.Value()),
+		NumCoresPerSocket:     ptr.To(int(rctx.NutanixMachine.Spec.VCPUsPerSocket)),
+		NumSockets:            ptr.To(int(rctx.NutanixMachine.Spec.VCPUSockets)),
+		HardwareClockTimezone: ptr.To("UTC"),
+	}
+
 	peUUID, subnetUUIDs, err := r.GetSubnetAndPEUUIDs(rctx)
 	if err != nil {
 		log.Error(err, fmt.Sprintf("failed to get the config for VM %s.", vmName))
@@ -814,141 +1361,197 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext) (*pr
 		return nil, err
 	}
 
-	vmInput := &prismclientv3.VMIntentInput{}
-	vmSpec := &prismclientv3.VM{Name: utils.StringPtr(vmName)}
+	// Set the metro placement customAttributes on the VM for Metro/MetroSite failure domains.
+	setMetroCustomAttributes(rctx, vm)
 
-	nicList := make([]*prismclientv3.VMNic, len(subnetUUIDs))
+	// Set cluster reference
+	vm.Cluster = vmmconfig.NewClusterReference()
+	vm.Cluster.ExtId = &peUUID
+
+	// Set Nics
+	nics := make([]vmmconfig.Nic, len(subnetUUIDs))
 	for idx, subnetUUID := range subnetUUIDs {
-		nicList[idx] = &prismclientv3.VMNic{
-			SubnetReference: &prismclientv3.Reference{
-				UUID: utils.StringPtr(subnetUUID),
-				Kind: utils.StringPtr("subnet"),
-			},
-		}
+		vmNic := vmmconfig.NewNic()
+		vmNic.NetworkInfo = vmmconfig.NewNicNetworkInfo()
+		vmNic.NetworkInfo.Subnet = vmmconfig.NewSubnetReference()
+		vmNic.NetworkInfo.Subnet.ExtId = &subnetUUID
+		nics[idx] = *vmNic
 	}
+	vm.Nics = nics
 
-	// Set Categories to VM Sepc before creating VM
-	categories, err := GetCategoryVMSpec(ctx, v3Client, r.getMachineCategoryIdentifiers(rctx))
+	// Set categories on VM
+	categoryIdentifiers, err := r.getMachineCategoryIdentifiers(rctx)
 	if err != nil {
-		errorMsg := fmt.Errorf("error occurred while creating category spec for vm %s: %v", vmName, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		errorMsg := fmt.Errorf("error occurred while getting category identifiers for vm %s: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
 		return nil, errorMsg
 	}
 
-	vmMetadata := &prismclientv3.Metadata{
-		Kind:        utils.StringPtr("vm"),
-		SpecVersion: utils.Int64Ptr(1),
-		Categories:  categories,
-	}
-	// Set Project in VM Spec before creating VM
-	err = r.addVMToProject(rctx, vmMetadata)
+	categoryReferences, err := GetPrismReferencesOfCategoryIdentifiers(ctx, rctx.ConvergedClient, categoryIdentifiers)
 	if err != nil {
-		errorMsg := fmt.Errorf("error occurred while trying to add VM %s to project: %v", vmName, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
+		errorMsg := fmt.Errorf("error occurred while creating category spec for vm %s: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
+		return nil, errorMsg
+	}
+	vm.Categories = categoryReferences
+
+	// Set Project in VM Spec before creating VM
+	err = r.addVMToProject(rctx, vm)
+	if err != nil {
+		errorMsg := fmt.Errorf("error occurred while trying to add VM %s to project: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
+		return nil, errorMsg
 	}
 
 	// Get GPU list
-	gpuList, err := GetGPUList(ctx, v3Client, rctx.NutanixMachine.Spec.GPUs, peUUID)
+	gpus, err := GetGPUList(ctx, convergedClient, rctx.NutanixMachine.Spec.GPUs, peUUID)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to get the GPU list to create the VM %s. %v", vmName, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
+		errorMsg := fmt.Errorf("failed to get the GPU list to create the VM %s: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
+		return nil, errorMsg
 	}
+	vm.Gpus = gpus
 
-	diskList, err := getDiskList(rctx, peUUID)
+	disks, cdRoms, err := getDiskList(rctx, peUUID)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to get the disk list to create the VM %s. %v", vmName, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
+		errorMsg := fmt.Errorf("failed to get the disk list to create the VM %s: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
+		return nil, errorMsg
 	}
+	vm.Disks = disks
+	vm.CdRoms = cdRoms
 
-	memorySizeMib := GetMibValueOfQuantity(rctx.NutanixMachine.Spec.MemorySize)
-	vmSpec.Resources = &prismclientv3.VMResources{
-		PowerState:            utils.StringPtr("ON"),
-		HardwareClockTimezone: utils.StringPtr("UTC"),
-		NumVcpusPerSocket:     utils.Int64Ptr(int64(rctx.NutanixMachine.Spec.VCPUsPerSocket)),
-		NumSockets:            utils.Int64Ptr(int64(rctx.NutanixMachine.Spec.VCPUSockets)),
-		MemorySizeMib:         utils.Int64Ptr(memorySizeMib),
-		NicList:               nicList,
-		DiskList:              diskList,
-		GpuList:               gpuList,
-	}
-	vmSpec.ClusterReference = &prismclientv3.Reference{
-		Kind: utils.StringPtr("cluster"),
-		UUID: utils.StringPtr(peUUID),
-	}
-
-	if err := r.addGuestCustomizationToVM(rctx, vmSpec); err != nil {
-		errorMsg := fmt.Errorf("error occurred while adding guest customization to vm spec: %v", err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
-	}
-
-	// Set BootType in VM Spec before creating VM
-	err = r.addBootTypeToVM(rctx, vmSpec)
-	if err != nil {
-		errorMsg := fmt.Errorf("error occurred while adding boot type to vm spec: %v", err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
-	}
-
-	vmInput.Spec = vmSpec
-	vmInput.Metadata = vmMetadata
-	// Create the actual VM/Machine
-	log.Info(fmt.Sprintf("Creating VM with name %s for cluster %s", vmName, rctx.NutanixCluster.Name))
-	vmResponse, err := v3Client.V3.CreateVM(ctx, vmInput)
-	if err != nil {
-		errorMsg := fmt.Errorf("failed to create VM %s. error: %v", vmName, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
-	}
-
-	if vmResponse == nil || vmResponse.Metadata == nil || vmResponse.Metadata.UUID == nil || *vmResponse.Metadata.UUID == "" {
-		errorMsg := fmt.Errorf("no valid VM UUID found in response after creating vm %s", rctx.Machine.Name)
+	if err := r.addGuestCustomizationToVM(rctx, vm); err != nil {
+		errorMsg := fmt.Errorf("error occurred while adding guest customization to vm spec: %w", err)
 		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
 		return nil, errorMsg
 	}
-	vmUuid := *vmResponse.Metadata.UUID
+
+	// Set BootType in VM Spec before creating VM
+	err = r.addBootTypeToVM(rctx, vm)
+	if err != nil {
+		errorMsg := fmt.Errorf("error occurred while adding boot type to vm spec: %w", err)
+		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		return nil, errorMsg
+	}
+
+	// Create the actual VM/Machine
+	log.Info(fmt.Sprintf("Creating VM with name %s for cluster %s", vmName, rctx.NutanixCluster.Name))
+	vm, err = convergedClient.VMs.Create(ctx, vm)
+	if err != nil {
+		errorMsg := fmt.Errorf("failed to create VM %s: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
+		return nil, errorMsg
+	}
+
+	vmUuid := *vm.ExtId
+	powerState := "UNKNOWN"
+	if vm.PowerState != nil {
+		powerState = vm.PowerState.GetName()
+	}
+	log.V(1).Info(fmt.Sprintf("Created VM %s. Got the vm UUID: %s, power state: %s", vmName, vmUuid, powerState))
+
 	// set the VM UUID on the nutanix machine as soon as it is available. VM UUID can be used for cleanup in case of failure
 	rctx.NutanixMachine.Spec.ProviderID = GenerateProviderID(vmUuid)
 	rctx.NutanixMachine.Status.VmUUID = vmUuid
 
-	log.V(1).Info(fmt.Sprintf("Sent the post request to create VM %s. Got the vm UUID: %s, status.state: %s", vmName, vmUuid, *vmResponse.Status.State))
-	log.V(1).Info(fmt.Sprintf("Getting task vmUUID for VM %s", vmName))
-	lastTaskUUID, err := GetTaskUUIDFromVM(vmResponse)
+	err = r.patchMachine(rctx)
 	if err != nil {
-		errorMsg := fmt.Errorf("error occurred fetching task UUID from vm %s after creation: %v", rctx.Machine.Name, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, errorMsg
+		log.Error(err, "failed to patch NutanixMachine after setting VmUUID")
+		return nil, err
 	}
 
-	if lastTaskUUID == "" {
-		errorMsg := fmt.Errorf("failed to retrieve task UUID for VM %s after creation", vmName)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, errorMsg
-	}
-
-	log.Info(fmt.Sprintf("Waiting for task %s to get completed for VM %s", lastTaskUUID, rctx.NutanixMachine.Name))
-	if err := nutanixclient.WaitForTaskToSucceed(ctx, v3Client, lastTaskUUID); err != nil {
-		errorMsg := fmt.Errorf("error occurred while waiting for task %s to start: %v", lastTaskUUID, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, errorMsg
-	}
-
-	log.Info("Fetching VM after creation")
-	vm, err = FindVMByUUID(ctx, v3Client, vmUuid)
-	if err != nil {
-		errorMsg := fmt.Errorf("error occurred while getting VM %s after creation: %v", vmName, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, errorMsg
-	}
-
-	conditions.MarkTrue(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
+	v1beta1conditions.MarkTrue(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
+	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+		Type:   string(infrav1.VMProvisionedCondition),
+		Status: metav1.ConditionTrue,
+		Reason: capiv1beta1.ProvisionedV1Beta2Reason,
+	})
 	return vm, nil
 }
 
-func (r *NutanixMachineReconciler) addGuestCustomizationToVM(rctx *nctx.MachineContext, vmSpec *prismclientv3.VM) error {
+// addCustomAttributes sets custom attributes on the VM, including the provider ID.
+// It is a no-op if the desired attributes are already present on the VM.
+func (r *NutanixMachineReconciler) addCustomAttributes(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
+	ctx := rctx.Context
+	log := ctrl.LoggerFrom(ctx)
+	convergedClient := rctx.ConvergedClient
+
+	vmName := *vm.Name
+
+	if slices.ContainsFunc(vm.CustomAttributes, func(attr string) bool {
+		return strings.HasPrefix(attr, vmCustomAttributePrefix4ProviderID)
+	}) {
+		log.V(1).Info(fmt.Sprintf("Custom attributes already present on VM %s, skipping update", vmName))
+		return nil
+	}
+
+	vmUUID := *vm.ExtId
+	desiredAttr := vmCustomAttributePrefix4ProviderID + vmUUID
+
+	log.V(1).Info(fmt.Sprintf("Updating custom attributes on VM %s: %v", vmName, []string{desiredAttr}))
+	_, err := convergedClient.VMs.AddVmCustomAttributes(ctx, vmUUID, []string{desiredAttr})
+	if err != nil {
+		errMsg := fmt.Errorf("failed to update custom attributes on VM %s with UUID %s: %w", vmName, vmUUID, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errMsg)
+		}
+		return errMsg
+	}
+	return nil
+}
+
+// powerOnVM powers on the VM, waits for the task to complete, and returns the
+// re-fetched VM. Both the "existing VM found off" and "newly created VM" paths
+// use this so power-on error handling stays in one place.
+func (r *NutanixMachineReconciler) powerOnVM(rctx *nctx.MachineContext, vmUUID, vmName string) (*vmmconfig.Vm, error) {
+	ctx := rctx.Context
+	log := ctrl.LoggerFrom(ctx)
+	convergedClient := rctx.ConvergedClient
+
+	log.Info(fmt.Sprintf("Powering on VM %s", vmName))
+	powerOnTask, err := convergedClient.VMs.PowerOnVM(vmUUID)
+	if err != nil {
+		errMsg := fmt.Errorf("error occured while powering on VM %s: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(powerOnErrorFailureReason, errMsg)
+		}
+		return nil, errMsg
+	}
+	_, err = powerOnTask.Wait(ctx)
+	if err != nil {
+		errMsg := fmt.Errorf("error occured while waiting for VM %s to power on: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(powerOnErrorFailureReason, errMsg)
+		}
+		return nil, errMsg
+	}
+
+	log.Info(fmt.Sprintf("Fetching VM %s after power on", vmName))
+	vm, err := FindVMByUUID(ctx, convergedClient, vmUUID)
+	if err != nil {
+		errorMsg := fmt.Errorf("error occurred while getting VM %s after power on: %w", vmName, err)
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(powerOnErrorFailureReason, errorMsg)
+		}
+		return nil, errorMsg
+	}
+	return vm, nil
+}
+
+func (r *NutanixMachineReconciler) addGuestCustomizationToVM(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
 	// Get the bootstrapData
 	bootstrapRef := rctx.NutanixMachine.Spec.BootstrapRef
 	if bootstrapRef.Kind == infrav1.NutanixMachineBootstrapRefKindSecret {
@@ -957,142 +1560,170 @@ func (r *NutanixMachineReconciler) addGuestCustomizationToVM(rctx *nctx.MachineC
 			return err
 		}
 
+		// TODO: Remove this once AOS 7.3 is no longer supported
+		// Remove the jinja template line to fix AOS 7.3 regression where VMM service
+		// incorrectly checks for #cloud-config being the prefix. The bootstrap data typically
+		// starts with "## template: jinja\n#cloud-config\n" but AOS 7.3 expects #cloud-config first.
+		bootstrapData = bytes.TrimPrefix(bootstrapData, []byte("## template: jinja\n"))
+		// TODO: Remove this once AOS 7.3 is no longer supported
+		// substitute {{ ds.meta_data.hostname }} with the machine name
+		// to fix AOS 7.3 regression where VMM service
+		// incorrectly checks for #cloud-config being the prefix. The bootstrap data typically
+		// starts with "## template: jinja\n#cloud-config\n" but AOS 7.3 expects #cloud-config first.
+		bootstrapData = bytes.ReplaceAll(bootstrapData, []byte("{{ ds.meta_data.hostname }}"), []byte(rctx.Machine.Name))
 		// Encode the bootstrapData by base64
 		bsdataEncoded := base64.StdEncoding.EncodeToString(bootstrapData)
 		metadata := fmt.Sprintf("{\"hostname\": \"%s\", \"uuid\": \"%s\"}", rctx.Machine.Name, uuid.New())
 		metadataEncoded := base64.StdEncoding.EncodeToString([]byte(metadata))
 
-		vmSpec.Resources.GuestCustomization = &prismclientv3.GuestCustomization{
-			IsOverridable: utils.BoolPtr(true),
-			CloudInit: &prismclientv3.GuestCustomizationCloudInit{
-				UserData: utils.StringPtr(bsdataEncoded),
-				MetaData: utils.StringPtr(metadataEncoded),
-			},
+		cloudInit := vmmconfig.NewCloudInit()
+		cloudInit.Metadata = ptr.To(metadataEncoded)
+		cloudInit.DatasourceType = vmmconfig.CLOUDINITDATASOURCETYPE_CONFIG_DRIVE_V2.Ref()
+		userData := vmmconfig.NewUserdata()
+		userData.Value = ptr.To(bsdataEncoded)
+		err = cloudInit.SetCloudInitScript(*userData)
+		if err != nil {
+			return err
+		}
+		cloudInit.CloudInitScriptItemDiscriminator_ = nil
+
+		vm.GuestCustomization = vmmconfig.NewGuestCustomizationParams()
+		err = vm.GuestCustomization.SetConfig(*cloudInit)
+		if err != nil {
+			return err
 		}
 	}
 
 	return nil
 }
 
-func getDiskList(rctx *nctx.MachineContext, peUUID string) ([]*prismclientv3.VMDisk, error) {
-	diskList := make([]*prismclientv3.VMDisk, 0)
+func getDiskList(rctx *nctx.MachineContext, peUUID string) ([]vmmconfig.Disk, []vmmconfig.CdRom, error) {
+	disks := make([]vmmconfig.Disk, 0)
+	cdRoms := make([]vmmconfig.CdRom, 0)
 
 	systemDisk, err := getSystemDisk(rctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	diskList = append(diskList, systemDisk)
+	disks = append(disks, *systemDisk)
 
 	bootstrapRef := rctx.NutanixMachine.Spec.BootstrapRef
 	if bootstrapRef.Kind == infrav1.NutanixMachineBootstrapRefKindImage {
 		bootstrapDisk, err := getBootstrapDisk(rctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
-		diskList = append(diskList, bootstrapDisk)
+		cdRoms = append(cdRoms, *bootstrapDisk)
 	}
 
-	dataDisks, err := getDataDisks(rctx, peUUID)
+	dataDisks, dataCdRoms, err := getDataDisks(rctx, peUUID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	diskList = append(diskList, dataDisks...)
+	disks = append(disks, dataDisks...)
+	cdRoms = append(cdRoms, dataCdRoms...)
 
-	return diskList, nil
+	return disks, cdRoms, nil
 }
 
-func getSystemDisk(rctx *nctx.MachineContext) (*prismclientv3.VMDisk, error) {
-	var nodeOSImage *prismclientv3.ImageIntentResponse
+func getSystemDisk(rctx *nctx.MachineContext) (*vmmconfig.Disk, error) {
+	var nodeOSImage *imageModels.Image
 	var err error
 	if rctx.NutanixMachine.Spec.Image != nil {
 		nodeOSImage, err = GetImage(
 			rctx.Context,
-			rctx.NutanixClient,
+			rctx.ConvergedClient,
 			*rctx.NutanixMachine.Spec.Image,
 		)
 	} else if rctx.NutanixMachine.Spec.ImageLookup != nil {
 		nodeOSImage, err = GetImageByLookup(
 			rctx.Context,
-			rctx.NutanixClient,
+			rctx.ConvergedClient,
 			rctx.NutanixMachine.Spec.ImageLookup.Format,
 			&rctx.NutanixMachine.Spec.ImageLookup.BaseOS,
-			rctx.Machine.Spec.Version,
+			&rctx.Machine.Spec.Version,
 		)
 	}
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to get system disk image %q: %w", rctx.NutanixMachine.Spec.Image, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
+		return nil, errorMsg
 	}
 
 	// Consider this a precaution. If the image is marked for deletion after we
 	// create the "VM create" task, then that task will fail. We will handle that
 	// failure separately.
-	if ImageMarkedForDeletion(nodeOSImage) {
-		err := fmt.Errorf("system disk image %s is being deleted", *nodeOSImage.Metadata.UUID)
+	markedForDeletion, err := ImageMarkedForDeletion(rctx.Context, rctx.ConvergedClient, nodeOSImage)
+	if err != nil {
+		return nil, err
+	}
+	if markedForDeletion {
+		err := fmt.Errorf("system disk image %s is being deleted", *nodeOSImage.ExtId)
 		rctx.SetFailureStatus(createErrorFailureReason, err)
 		return nil, err
 	}
 
-	systemDiskSizeMib := GetMibValueOfQuantity(rctx.NutanixMachine.Spec.SystemDiskSize)
-	systemDisk, err := CreateSystemDiskSpec(*nodeOSImage.Metadata.UUID, systemDiskSizeMib)
+	systemDiskSizeInBytes := rctx.NutanixMachine.Spec.SystemDiskSize.Value()
+	systemDisk, err := CreateSystemDiskSpec(*nodeOSImage.ExtId, systemDiskSizeInBytes)
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while creating system disk spec: %w", err)
 		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
+		return nil, errorMsg
 	}
 
 	return systemDisk, nil
 }
 
-func getBootstrapDisk(rctx *nctx.MachineContext) (*prismclientv3.VMDisk, error) {
+func getBootstrapDisk(rctx *nctx.MachineContext) (*vmmconfig.CdRom, error) {
 	bootstrapImageRef := infrav1.NutanixResourceIdentifier{
 		Type: infrav1.NutanixIdentifierName,
 		Name: ptr.To(rctx.NutanixMachine.Spec.BootstrapRef.Name),
 	}
-	bootstrapImage, err := GetImage(rctx.Context, rctx.NutanixClient, bootstrapImageRef)
+	bootstrapImage, err := GetImage(rctx.Context, rctx.ConvergedClient, bootstrapImageRef)
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to get bootstrap disk image %q: %w", bootstrapImageRef, err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
+		return nil, errorMsg
 	}
 
 	// Consider this a precaution. If the image is marked for deletion after we
 	// create the "VM create" task, then that task will fail. We will handle that
 	// failure separately.
-	if ImageMarkedForDeletion(bootstrapImage) {
-		err := fmt.Errorf("bootstrap disk image %s is being deleted", *bootstrapImage.Metadata.UUID)
+	markedForDeletion, err := ImageMarkedForDeletion(rctx.Context, rctx.ConvergedClient, bootstrapImage)
+	if err != nil {
+		return nil, err
+	}
+	if markedForDeletion {
+		err := fmt.Errorf("bootstrap disk image %s is being deleted", *bootstrapImage.ExtId)
 		rctx.SetFailureStatus(createErrorFailureReason, err)
 		return nil, err
 	}
 
-	bootstrapDisk := &prismclientv3.VMDisk{
-		DeviceProperties: &prismclientv3.VMDiskDeviceProperties{
-			DeviceType: ptr.To(deviceTypeCDROM),
-			DiskAddress: &prismclientv3.DiskAddress{
-				AdapterType: ptr.To(adapterTypeIDE),
-				DeviceIndex: ptr.To(int64(0)),
-			},
-		},
-		DataSourceReference: &prismclientv3.Reference{
-			Kind: ptr.To(strings.ToLower(infrav1.NutanixMachineBootstrapRefKindImage)),
-			UUID: bootstrapImage.Metadata.UUID,
-		},
-	}
+	cdRom := vmmconfig.NewCdRom()
+	cdRom.DiskAddress = vmmconfig.NewCdRomAddress()
+	cdRom.DiskAddress.Index = ptr.To(0)
+	cdRom.DiskAddress.BusType = vmmconfig.CDROMBUSTYPE_IDE.Ref()
+	cdRom.BackingInfo = newVmDiskWithImageRef(bootstrapImage.ExtId, 0)
 
-	return bootstrapDisk, nil
+	return cdRom, nil
 }
 
-func getDataDisks(rctx *nctx.MachineContext, peUUID string) ([]*prismclientv3.VMDisk, error) {
-	dataDisks, err := CreateDataDiskList(rctx.Context, rctx.NutanixClient, rctx.NutanixMachine.Spec.DataDisks, peUUID)
+func getDataDisks(rctx *nctx.MachineContext, peUUID string) ([]vmmconfig.Disk, []vmmconfig.CdRom, error) {
+	dataDisks, dataCdRoms, err := CreateDataDiskList(rctx.Context, rctx.ConvergedClient, rctx.NutanixMachine.Spec.DataDisks, peUUID)
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while creating data disk spec: %w", err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		return nil, err
+		if !isRetryableAPIError(err) {
+			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		}
+		return nil, nil, errorMsg
 	}
 
-	return dataDisks, nil
+	return dataDisks, dataCdRoms, nil
 }
 
 // getBootstrapData returns the Bootstrap data from the ref secret
@@ -1121,54 +1752,106 @@ func (r *NutanixMachineReconciler) getBootstrapData(rctx *nctx.MachineContext) (
 
 func (r *NutanixMachineReconciler) patchMachine(rctx *nctx.MachineContext) error {
 	log := ctrl.LoggerFrom(rctx.Context)
-	patchHelper, err := patch.NewHelper(rctx.NutanixMachine, r.Client)
+	patchHelper, err := v1beta1patch.NewHelper(rctx.NutanixMachine, r.Client)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to create patch helper to patch machine %s: %v", rctx.NutanixMachine.Name, err)
+		errorMsg := fmt.Errorf("failed to create patch helper to patch machine %s: %w", rctx.NutanixMachine.Name, err)
 		return errorMsg
 	}
 	err = patchHelper.Patch(rctx.Context, rctx.NutanixMachine)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to patch machine %s: %v", rctx.NutanixMachine.Name, err)
+		errorMsg := fmt.Errorf("failed to patch machine %s: %w", rctx.NutanixMachine.Name, err)
 		return errorMsg
 	}
 	log.V(1).Info(fmt.Sprintf("Patched machine %s: Status %+v Spec %+v", rctx.NutanixMachine.Name, rctx.NutanixMachine.Status, rctx.NutanixMachine.Spec))
 	return nil
 }
 
-func (r *NutanixMachineReconciler) assignAddressesToMachine(rctx *nctx.MachineContext, vm *prismclientv3.VMIntentResponse) error {
-	rctx.NutanixMachine.Status.Addresses = []capiv1.MachineAddress{}
-	if vm.Status == nil || vm.Status.Resources == nil {
-		return fmt.Errorf("unable to fetch network interfaces from VM. Retrying")
+func getIpsFromIpv4Info(config *vmmconfig.Ipv4Info) []capiv1beta1.MachineAddress {
+	addresses := []capiv1beta1.MachineAddress{}
+	if config == nil {
+		return addresses
 	}
-	foundIPs := 0
-	for _, nic := range vm.Status.Resources.NicList {
-		for _, ipEndpoint := range nic.IPEndpointList {
-			if ipEndpoint.IP != nil {
-				rctx.NutanixMachine.Status.Addresses = append(rctx.NutanixMachine.Status.Addresses, capiv1.MachineAddress{
-					Type:    capiv1.MachineInternalIP,
-					Address: *ipEndpoint.IP,
-				})
-				foundIPs++
+
+	for _, ip := range config.LearnedIpAddresses {
+		if ip.Value == nil {
+			continue
+		}
+
+		addresses = append(addresses, capiv1beta1.MachineAddress{
+			Type:    capiv1beta1.MachineInternalIP,
+			Address: *ip.Value,
+		})
+	}
+
+	return addresses
+}
+
+// getAddressesFromNic extracts IP addresses from a NIC, preferring the new
+// NicNetworkInfo over the deprecated NetworkInfo. SR-IOV NICs lack IP fields
+// and fall back to the deprecated NetworkInfo.
+func getAddressesFromNic(nic vmmconfig.Nic) []capiv1beta1.MachineAddress {
+	var ipv4Config *vmmconfig.Ipv4Config
+	var ipv4Info *vmmconfig.Ipv4Info
+
+	if nicInfo := nic.GetNicNetworkInfo(); nicInfo != nil {
+		switch info := nicInfo.(type) {
+		case vmmconfig.VirtualEthernetNicNetworkInfo:
+			ipv4Config = info.Ipv4Config
+			ipv4Info = info.Ipv4Info
+		case vmmconfig.DpOffloadNicNetworkInfo:
+			ipv4Config = info.Ipv4Config
+			ipv4Info = info.Ipv4Info
+		case vmmconfig.SriovNicNetworkInfo:
+			// SR-IOV NICs only carry VlanId; fall through to deprecated NetworkInfo.
+			if nic.NetworkInfo != nil {
+				ipv4Config = nic.NetworkInfo.Ipv4Config
+				ipv4Info = nic.NetworkInfo.Ipv4Info
 			}
 		}
+	} else if nic.NetworkInfo != nil {
+		ipv4Config = nic.NetworkInfo.Ipv4Config
+		ipv4Info = nic.NetworkInfo.Ipv4Info
 	}
-	if foundIPs == 0 {
-		return fmt.Errorf("unable to determine network interfaces from VM. Retrying")
+
+	if ipv4Config != nil && ipv4Config.IpAddress != nil && ipv4Config.IpAddress.Value != nil {
+		return []capiv1beta1.MachineAddress{{
+			Type:    capiv1beta1.MachineInternalIP,
+			Address: *ipv4Config.IpAddress.Value,
+		}}
 	}
-	rctx.IP = rctx.NutanixMachine.Status.Addresses[0].Address
-	rctx.NutanixMachine.Status.Addresses = append(rctx.NutanixMachine.Status.Addresses, capiv1.MachineAddress{
-		Type:    capiv1.MachineHostName,
-		Address: *vm.Spec.Name,
+
+	return getIpsFromIpv4Info(ipv4Info)
+}
+
+func (r *NutanixMachineReconciler) assignAddressesToMachine(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
+	var addresses []capiv1beta1.MachineAddress
+	for _, nic := range vm.Nics {
+		addresses = append(addresses, getAddressesFromNic(nic)...)
+	}
+
+	if len(addresses) == 0 {
+		return fmt.Errorf("unable to determine network interfaces from VM: %s. Retrying", *vm.Name)
+	}
+
+	addresses = append(addresses, capiv1beta1.MachineAddress{
+		Type:    capiv1beta1.MachineHostName,
+		Address: *vm.Name,
+	}, capiv1beta1.MachineAddress{
+		Type:    capiv1beta1.MachineInternalDNS,
+		Address: *vm.Name,
 	})
+
+	rctx.IP = addresses[0].Address
+	rctx.NutanixMachine.Status.Addresses = addresses
 	return nil
 }
 
-func (r *NutanixMachineReconciler) getMachineCategoryIdentifiers(rctx *nctx.MachineContext) []*infrav1.NutanixCategoryIdentifier {
+func (r *NutanixMachineReconciler) getMachineCategoryIdentifiers(rctx *nctx.MachineContext) ([]*infrav1.NutanixCategoryIdentifier, error) {
 	log := ctrl.LoggerFrom(rctx.Context)
 	categoryIdentifiers := GetDefaultCAPICategoryIdentifiers(rctx.Cluster.Name)
 	// Only try to create default categories. ignoring error so that we can return all including
 	// additionalCategories as well
-	_, err := GetOrCreateCategories(rctx.Context, rctx.NutanixClient, categoryIdentifiers)
+	_, err := GetOrCreateCategories(rctx.Context, rctx.ConvergedClient, categoryIdentifiers)
 	if err != nil {
 		log.Error(err, "Failed to getOrCreateCategories")
 	}
@@ -1181,23 +1864,58 @@ func (r *NutanixMachineReconciler) getMachineCategoryIdentifiers(rctx *nctx.Mach
 		}
 	}
 
-	return categoryIdentifiers
+	// Add the vHADomain category if the machine is configured with a NutanixMetro/NutanixMetroSite
+	// failureDomain. The vHADomain category is applied only at VM creation and is never re-synced onto
+	// an already-created VM, so this must succeed before the VM is created. Returning the error (rather
+	// than swallowing it) requeues the reconcile until the vHADomain and its Prism Central category are
+	// ready; otherwise a VM created before the vHADomain is ready (e.g. the first control-plane node on
+	// a fresh metro cluster) would be permanently left out of its metro protection policy/recovery plan.
+	if isNutanixMetroFailureDomain(rctx.Machine.Spec.FailureDomain) ||
+		isNutanixMetroSiteFailureDomain(rctx.Machine.Spec.FailureDomain) {
+		vhaCategory, err := getVHADomainCategory(rctx, r.Client)
+		if err != nil {
+			return nil, err
+		}
+		categoryIdentifiers = append(categoryIdentifiers, vhaCategory)
+		log.Info(fmt.Sprintf("Adding the vHADomain category (key: %s, value %s) to VM", vhaCategory.Key, vhaCategory.Value))
+	}
+
+	return categoryIdentifiers, nil
 }
 
-func (r *NutanixMachineReconciler) addBootTypeToVM(rctx *nctx.MachineContext, vmSpec *prismclientv3.VM) error {
+func (r *NutanixMachineReconciler) addBootTypeToVM(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
 	bootType := rctx.NutanixMachine.Spec.BootType
 	// Defaults to legacy if boot type is not set.
 	if bootType != "" {
 		if bootType != infrav1.NutanixBootTypeLegacy && bootType != infrav1.NutanixBootTypeUEFI {
 			errorMsg := fmt.Errorf("boot type must be %s or %s but was %s", string(infrav1.NutanixBootTypeLegacy), string(infrav1.NutanixBootTypeUEFI), bootType)
-			conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.VMBootTypeInvalid, capiv1.ConditionSeverityError, "%s", errorMsg.Error())
+			v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.VMBootTypeInvalid, capiv1beta1.ConditionSeverityError, "%s", errorMsg.Error())
+			v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+				Type:    string(infrav1.VMProvisionedCondition),
+				Status:  metav1.ConditionFalse,
+				Reason:  infrav1.VMBootTypeInvalid,
+				Message: errorMsg.Error(),
+			})
 			return errorMsg
 		}
 
+		bootOrder := []vmmconfig.BootDeviceType{vmmconfig.BOOTDEVICETYPE_CDROM, vmmconfig.BOOTDEVICETYPE_DISK, vmmconfig.BOOTDEVICETYPE_NETWORK}
+
 		// Only modify VM spec if boot type is UEFI. Otherwise, assume default Legacy mode
+		vm.BootConfig = vmmconfig.NewOneOfVmBootConfig()
 		if bootType == infrav1.NutanixBootTypeUEFI {
-			vmSpec.Resources.BootConfig = &prismclientv3.VMBootConfig{
-				BootType: utils.StringPtr(strings.ToUpper(string(bootType))),
+			uefi := vmmconfig.NewUefiBoot()
+			uefi.BootOrder = bootOrder
+			err := vm.BootConfig.SetValue(*uefi)
+			if err != nil {
+				return err
+			}
+		} else {
+			legacy := vmmconfig.NewLegacyBoot()
+			legacy.BootOrder = bootOrder
+			err := vm.BootConfig.SetValue(*legacy)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -1205,7 +1923,7 @@ func (r *NutanixMachineReconciler) addBootTypeToVM(rctx *nctx.MachineContext, vm
 	return nil
 }
 
-func (r *NutanixMachineReconciler) addVMToProject(rctx *nctx.MachineContext, vmMetadata *prismclientv3.Metadata) error {
+func (r *NutanixMachineReconciler) addVMToProject(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
 	log := ctrl.LoggerFrom(rctx.Context)
 	vmName := rctx.Machine.Name
 	projectRef := rctx.NutanixMachine.Spec.Project
@@ -1214,26 +1932,43 @@ func (r *NutanixMachineReconciler) addVMToProject(rctx *nctx.MachineContext, vmM
 		return nil
 	}
 
-	if vmMetadata == nil {
-		errorMsg := fmt.Errorf("metadata cannot be nil when adding VM %s to project", vmName)
+	if vm == nil {
+		errorMsg := fmt.Errorf("VM cannot be nil when adding VM %s to project", vmName)
 		log.Error(errorMsg, "failed to add vm to project")
-		conditions.MarkFalse(rctx.NutanixMachine, infrav1.ProjectAssignedCondition, infrav1.ProjectAssignationFailed, capiv1.ConditionSeverityError, "%s", errorMsg.Error())
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.ProjectAssignedCondition, infrav1.ProjectAssignationFailed, capiv1beta1.ConditionSeverityError, "%s", errorMsg.Error())
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.ProjectAssignedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.ProjectAssignationFailed,
+			Message: errorMsg.Error(),
+		})
 		return errorMsg
 	}
 
-	projectUUID, err := GetProjectUUID(rctx.Context, rctx.NutanixClient, projectRef.Name, projectRef.UUID)
+	projectExtId, err := GetProjectUUID(rctx.Context, rctx.NutanixClient, projectRef.Name, projectRef.UUID)
 	if err != nil {
-		errorMsg := fmt.Errorf("error occurred while searching for project for VM %s: %v", vmName, err)
+		errorMsg := fmt.Errorf("error occurred while searching for project for VM %s: %w", vmName, err)
 		log.Error(errorMsg, "error occurred while searching for project")
-		conditions.MarkFalse(rctx.NutanixMachine, infrav1.ProjectAssignedCondition, infrav1.ProjectAssignationFailed, capiv1.ConditionSeverityError, "%s", errorMsg.Error())
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.ProjectAssignedCondition, infrav1.ProjectAssignationFailed, capiv1beta1.ConditionSeverityError, "%s", errorMsg.Error())
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.ProjectAssignedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.ProjectAssignationFailed,
+			Message: errorMsg.Error(),
+		})
 		return errorMsg
 	}
 
-	vmMetadata.ProjectReference = &prismclientv3.Reference{
-		Kind: utils.StringPtr(projectKind),
-		UUID: utils.StringPtr(projectUUID),
-	}
-	conditions.MarkTrue(rctx.NutanixMachine, infrav1.ProjectAssignedCondition)
+	projRef := vmmconfig.NewProjectReference()
+	projRef.ExtId = &projectExtId
+	vm.Project = projRef
+
+	v1beta1conditions.MarkTrue(rctx.NutanixMachine, infrav1.ProjectAssignedCondition)
+	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+		Type:   string(infrav1.ProjectAssignedCondition),
+		Status: metav1.ConditionTrue,
+		Reason: infrav1.Succeeded,
+	})
 	return nil
 }
 
@@ -1242,12 +1977,12 @@ func (r *NutanixMachineReconciler) GetSubnetAndPEUUIDs(rctx *nctx.MachineContext
 		return "", nil, fmt.Errorf("cannot create machine config if machine context is nil")
 	}
 
-	peUUID, err := GetPEUUID(rctx.Context, rctx.NutanixClient, rctx.NutanixMachine.Spec.Cluster.Name, rctx.NutanixMachine.Spec.Cluster.UUID)
+	peUUID, err := GetPEUUID(rctx.Context, rctx.ConvergedClient, rctx.NutanixMachine.Spec.Cluster.Name, rctx.NutanixMachine.Spec.Cluster.UUID)
 	if err != nil {
 		return "", nil, err
 	}
 
-	subnetUUIDs, err := GetSubnetUUIDList(rctx.Context, rctx.NutanixClient, rctx.NutanixMachine.Spec.Subnets, peUUID)
+	subnetUUIDs, err := GetSubnetUUIDList(rctx.Context, rctx.ConvergedClient, rctx.NutanixMachine.Spec.Subnets, peUUID)
 	if err != nil {
 		return "", nil, err
 	}

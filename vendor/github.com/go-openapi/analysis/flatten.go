@@ -5,6 +5,7 @@ package analysis
 
 import (
 	"log"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -101,8 +102,6 @@ func newContext() *context {
 //   - merge allOf with extensions only
 //   - ...
 func Flatten(opts FlattenOpts) error {
-	debugLog("FlattenOpts: %#v", opts)
-
 	opts.flattenContext = newContext()
 
 	// 1. Recursively expand responses, parameters, path items and items in simple schemas.
@@ -176,21 +175,20 @@ func expand(opts *FlattenOpts) error {
 // normalizeRef strips the current file from any absolute file $ref. This works around issue go-openapi/spec#76:
 // leading absolute file in $ref is stripped.
 func normalizeRef(opts *FlattenOpts) error {
-	debugLog("normalizeRef")
-
 	altered := false
-	for k, w := range opts.Spec.references.allRefs {
-		if !strings.HasPrefix(w.String(), opts.BasePath+definitionsPath) { // may be a mix of / and \, depending on OS
-			continue
-		}
+	for _, refs := range []map[string]spec.Ref{opts.Spec.references.allRefs, opts.Spec.references.unmappedRefs} {
+		for k, w := range refs {
+			if !strings.HasPrefix(w.String(), opts.BasePath+definitionsPath) { // may be a mix of / and \, depending on OS
+				continue
+			}
 
-		altered = true
-		debugLog("stripping absolute path for: %s", w.String())
+			altered = true
 
-		// strip the base path from definition
-		if err := replace.UpdateRef(opts.Swagger(), k,
-			spec.MustCreateRef(path.Join(definitionsPath, path.Base(w.String())))); err != nil {
-			return err
+			// strip the base path from definition
+			if err := replace.UpdateRef(opts.Swagger(), k,
+				spec.MustCreateRef(path.Join(definitionsPath, path.Base(w.String())))); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -227,8 +225,6 @@ func importReferences(opts *FlattenOpts) error {
 
 // nameInlinedSchemas replaces every complex inline construct by a named definition.
 func nameInlinedSchemas(opts *FlattenOpts) error {
-	debugLog("nameInlinedSchemas")
-
 	namer := &InlineSchemaNamer{
 		Spec:           opts.Swagger(),
 		Operations:     operations.AllOpRefsByRef(opts.Spec, nil),
@@ -276,9 +272,12 @@ func removeUnusedSinglePass(opts *FlattenOpts) (hasRemoved bool) {
 		delete(expected, k)
 	}
 
+	for _, ref := range opts.Spec.references.unmappedRefs {
+		delete(expected, ref.String())
+	}
+
 	for k := range expected {
 		hasRemoved = true
-		debugLog("removing unused definition %s", path.Base(k))
 		if opts.Verbose {
 			log.Printf("info: removing unused definition: %s", path.Base(k))
 		}
@@ -290,10 +289,9 @@ func removeUnusedSinglePass(opts *FlattenOpts) (hasRemoved bool) {
 	return hasRemoved
 }
 
-func importKnownRef(entry sortref.RefRevIdx, refStr, newName string, opts *FlattenOpts) error {
+func importKnownRef(entry sortref.RefRevIdx, newName string, opts *FlattenOpts) error {
 	// rewrite ref with already resolved external ref (useful for cyclical refs):
 	// rewrite external refs to local ones
-	debugLog("resolving known ref [%s] to %s", refStr, newName)
 
 	for _, key := range entry.Keys {
 		if err := replace.UpdateRef(opts.Swagger(), key, spec.MustCreateRef(path.Join(definitionsPath, newName))); err != nil {
@@ -310,8 +308,6 @@ func importNewRef(entry sortref.RefRevIdx, refStr string, opts *FlattenOpts) err
 		newName  string
 	)
 
-	debugLog("resolving schema from remote $ref [%s]", refStr)
-
 	sch, err := spec.ResolveRefWithBase(opts.Swagger(), &entry.Ref, opts.ExpandOpts(false))
 	if err != nil {
 		return ErrResolveSchema(err)
@@ -327,15 +323,16 @@ func importNewRef(entry sortref.RefRevIdx, refStr string, opts *FlattenOpts) err
 	partialAnalyzer.analyzeSchema("", sch, "/")
 
 	// now rewrite those refs with rebase
-	for key, ref := range partialAnalyzer.references.allRefs {
-		if err := replace.UpdateRef(sch, key, spec.MustCreateRef(normalize.RebaseRef(entry.Ref.String(), ref.String()))); err != nil {
-			return ErrRewriteRef(key, entry.Ref.String(), err)
+	for _, refs := range []map[string]spec.Ref{partialAnalyzer.references.allRefs, partialAnalyzer.references.unmappedRefs} {
+		for key, ref := range refs {
+			if err := replace.UpdateRef(sch, key, spec.MustCreateRef(normalize.RebaseRef(entry.Ref.String(), ref.String()))); err != nil {
+				return ErrRewriteRef(key, entry.Ref.String(), err)
+			}
 		}
 	}
 
 	// generate a unique name - isOAIGen means that a naming conflict was resolved by changing the name
 	newName, isOAIGen = uniqifyName(opts.Swagger().Definitions, nameFromRef(entry.Ref, opts))
-	debugLog("new name for [%s]: %s - with name conflict:%t", strings.Join(entry.Keys, ", "), newName, isOAIGen)
 
 	opts.flattenContext.resolved[refStr] = newName
 
@@ -352,7 +349,6 @@ func importNewRef(entry sortref.RefRevIdx, refStr string, opts *FlattenOpts) err
 			resolved = opts.flattenContext.newRefs[key].resolved
 		}
 
-		debugLog("keeping track of ref: %s (%s), resolved: %t", key, newName, resolved)
 		opts.flattenContext.newRefs[key] = &newRef{
 			key:      key,
 			newName:  newName,
@@ -374,10 +370,18 @@ func importNewRef(entry sortref.RefRevIdx, refStr string, opts *FlattenOpts) err
 // At every iteration, new remotes may be found when digging deeper: they are rebased to the current schema before being imported.
 //
 // This returns true when no more remote references can be found.
-func importExternalReferences(opts *FlattenOpts) (bool, error) {
-	debugLog("importExternalReferences")
+// importableRefs returns every $ref that flatten has to bring into the root document: the ones the
+// model maps, and the ones held by keywords it does not.
+func importableRefs(sp *Spec) map[string]spec.Ref {
+	refs := make(map[string]spec.Ref, len(sp.references.schemas)+len(sp.references.unmappedRefs))
+	maps.Copy(refs, sp.references.schemas)
+	maps.Copy(refs, sp.references.unmappedRefs)
 
-	groupedRefs := sortref.ReverseIndex(opts.Spec.references.schemas, opts.BasePath)
+	return refs
+}
+
+func importExternalReferences(opts *FlattenOpts) (bool, error) {
+	groupedRefs := sortref.ReverseIndex(importableRefs(opts.Spec), opts.BasePath)
 	sortedRefStr := make([]string, 0, len(groupedRefs))
 	if opts.flattenContext == nil {
 		opts.flattenContext = newContext()
@@ -401,7 +405,7 @@ func importExternalReferences(opts *FlattenOpts) (bool, error) {
 
 		newName := opts.flattenContext.resolved[refStr]
 		if newName != "" {
-			if err := importKnownRef(entry, refStr, newName, opts); err != nil {
+			if err := importKnownRef(entry, newName, opts); err != nil {
 				return false, err
 			}
 
@@ -495,7 +499,6 @@ func stripPointersAndOAIGen(opts *FlattenOpts) error {
 // This function returns true whenever it re-inlined a complex schema, so the caller may chose to iterate
 // pointer and name resolution again.
 func stripOAIGen(opts *FlattenOpts) (bool, error) {
-	debugLog("stripOAIGen")
 	// Ensure the spec analysis is fresh, as previous steps (namePointers, etc.) might have modified refs.
 	opts.Spec.reload()
 
@@ -516,9 +519,6 @@ func stripOAIGen(opts *FlattenOpts) (bool, error) {
 
 	for _, k := range sortedKeys {
 		r := opts.flattenContext.newRefs[k]
-		debugLog("newRefs[%s]: isOAIGen: %t, resolved: %t, name: %s, path:%s, #parents: %d, parents: %v,  ref: %s",
-			k, r.isOAIGen, r.resolved, r.newName, r.path, len(r.parents), r.parents, r.schema.Ref.String())
-
 		if !r.isOAIGen || len(r.parents) == 0 {
 			continue
 		}
@@ -531,7 +531,6 @@ func stripOAIGen(opts *FlattenOpts) (bool, error) {
 		replacedWithComplex = replacedWithComplex || hasReplacedWithComplex
 	}
 
-	debugLog("replacedWithComplex: %t", replacedWithComplex)
 	opts.Spec.reload() // re-analyze
 
 	return replacedWithComplex, nil
@@ -561,14 +560,12 @@ func stripOAIGenForRef(opts *FlattenOpts, k string, r *newRef) (bool, error) {
 	pr := sortref.TopmostFirst(r.parents)
 
 	// rewrite first parent schema in hierarchical then lexicographical order
-	debugLog("rewrite first parent %s with schema", pr[0])
 	if err := replace.UpdateRefWithSchema(opts.Swagger(), pr[0], r.schema); err != nil {
 		return false, err
 	}
 
 	if pa, ok := opts.flattenContext.newRefs[pr[0]]; ok && pa.isOAIGen {
 		// update parent in ref index entry
-		debugLog("update parent entry: %s", pr[0])
 		pa.schema = r.schema
 		pa.resolved = false
 		replacedWithComplex = true
@@ -581,7 +578,6 @@ func stripOAIGenForRef(opts *FlattenOpts, k string, r *newRef) (bool, error) {
 
 			// set complex when replacing ref is an anonymous jsonpointer: further processing may be required
 			replacedWithComplex = replacedWithComplex || path.Dir(replacingRef.String()) != definitionsPath
-			debugLog("rewrite parent with ref: %s", replacingRef.String())
 
 			// NOTE: it is possible at this stage to introduce json pointers (to non-definitions places).
 			// Those are stripped later on.
@@ -591,7 +587,6 @@ func stripOAIGenForRef(opts *FlattenOpts, k string, r *newRef) (bool, error) {
 
 			if pa, ok := opts.flattenContext.newRefs[p]; ok && pa.isOAIGen {
 				// update parent in ref index
-				debugLog("update parent entry: %s", p)
 				pa.schema = r.schema
 				pa.resolved = false
 				replacedWithComplex = true
@@ -613,7 +608,6 @@ func stripOAIGenForRef(opts *FlattenOpts, k string, r *newRef) (bool, error) {
 	}
 
 	// remove OAIGen definition
-	debugLog("removing definition %s", path.Base(r.path))
 	delete(opts.Swagger().Definitions, path.Base(r.path))
 
 	// propagate changes in ref index for keys which have this one as a parent
@@ -651,7 +645,6 @@ func stripOAIGenForRef(opts *FlattenOpts, k string, r *newRef) (bool, error) {
 	}
 
 	// mark naming conflict as resolved
-	debugLog("marking naming conflict resolved for key: %s", r.key)
 	opts.flattenContext.newRefs[r.key].isOAIGen = false
 	opts.flattenContext.newRefs[r.key].resolved = true
 
@@ -662,7 +655,6 @@ func stripOAIGenForRef(opts *FlattenOpts, k string, r *newRef) (bool, error) {
 			return false, err
 		}
 
-		debugLog("re-inlined schema: parent: %s, %t", pr[0], asch.isAnalyzedAsComplex())
 		replacedWithComplex = replacedWithComplex || path.Dir(pr[0]) != definitionsPath && asch.isAnalyzedAsComplex()
 	}
 
@@ -674,11 +666,8 @@ func stripOAIGenForRef(opts *FlattenOpts, k string, r *newRef) (bool, error) {
 // This is carried on depth-first. Pointers to $refs which are top level definitions are replaced by the $ref itself.
 // Pointers to simple types are expanded, unless they express commonality (i.e. several such $ref are used).
 func namePointers(opts *FlattenOpts) error {
-	debugLog("name pointers")
-
 	refsToReplace := make(map[string]SchemaRef, len(opts.Spec.references.schemas))
 	for k, ref := range opts.Spec.references.allRefs {
-		debugLog("name pointers: %q => %#v", k, ref)
 		if path.Dir(ref.String()) == definitionsPath {
 			// this a ref to a top-level definition: ok
 			continue
@@ -695,7 +684,6 @@ func namePointers(opts *FlattenOpts) error {
 			opts.flattenContext.warnings = append(opts.flattenContext.warnings, result.Warnings...)
 		}
 
-		debugLog("planning pointer to replace at %s: %s, resolved to: %s", k, ref.String(), replacingRef.String())
 		refsToReplace[k] = SchemaRef{
 			Name:     k,            // caller
 			Ref:      replacingRef, // called
@@ -727,10 +715,8 @@ func namePointers(opts *FlattenOpts) error {
 		v.Ref = result.Ref
 		v.Schema = result.Schema
 		v.TopLevel = path.Dir(result.Ref.String()) == definitionsPath
-		debugLog("replacing pointer at %s: resolved to: %s", key, v.Ref.String())
 
 		if v.TopLevel {
-			debugLog("replace pointer %s by canonical definition: %s", key, v.Ref.String())
 
 			// if the schema is a $ref to a top level definition, just rewrite the pointer to this $ref
 			if err := replace.UpdateRef(opts.Swagger(), key, v.Ref); err != nil {
@@ -758,7 +744,6 @@ func flattenAnonPointer(key string, v SchemaRef, refsToReplace map[string]Schema
 	// otherwise, expand the pointer (single reference to a simple type)
 	//
 	// The named definition for this follows the target's key, not the caller's
-	debugLog("namePointers at %s for %s", key, v.Ref.String())
 
 	// qualify the expanded schema
 	asch, ers := Schema(SchemaOpts{Schema: v.Schema, Root: opts.Swagger(), BasePath: opts.BasePath, PathLoaderWithOptions: opts.PathLoaderWithOptions})
@@ -766,8 +751,6 @@ func flattenAnonPointer(key string, v SchemaRef, refsToReplace map[string]Schema
 		return ErrAtKey(key, ers)
 	}
 	callers := make([]string, 0, allocMediumMap)
-
-	debugLog("looking for callers")
 
 	an := New(opts.Swagger())
 	for k, w := range an.references.allRefs {
@@ -785,23 +768,16 @@ func flattenAnonPointer(key string, v SchemaRef, refsToReplace map[string]Schema
 		}
 	}
 
-	debugLog("callers for %s: %d", v.Ref.String(), len(callers))
 	if len(callers) == 0 {
 		// has already been updated and resolved
 		return nil
 	}
 
 	parts := sortref.KeyParts(v.Ref.String())
-	debugLog("number of callers for %s: %d", v.Ref.String(), len(callers))
 
 	// identifying edge case when the namer did nothing because we point to a non-schema object
 	// no definition is created and we expand the $ref for all callers
-	debugLog("decide what to do with the schema pointed to: asch.IsSimpleSchema=%t, len(callers)=%d, parts.IsSharedParam=%t, parts.IsSharedResponse=%t",
-		asch.IsSimpleSchema, len(callers), parts.IsSharedParam(), parts.IsSharedResponse(),
-	)
-
 	if (!asch.IsSimpleSchema || len(callers) > 1) && !parts.IsSharedParam() && !parts.IsSharedResponse() {
-		debugLog("replace JSON pointer at [%s] by definition: %s", key, v.Ref.String())
 		if err := namer.Name(v.Ref.String(), v.Schema, asch); err != nil {
 			return err
 		}
@@ -813,7 +789,6 @@ func flattenAnonPointer(key string, v SchemaRef, refsToReplace map[string]Schema
 			}
 
 			// move $ref for next to resolve
-			debugLog("identified caller of %s at [%s]", v.Ref.String(), caller)
 			c := refsToReplace[caller]
 			c.Ref = v.Ref
 			refsToReplace[caller] = c
@@ -823,7 +798,6 @@ func flattenAnonPointer(key string, v SchemaRef, refsToReplace map[string]Schema
 	}
 
 	// everything that is a simple schema and not factorizable is expanded
-	debugLog("expand JSON pointer for key=%s", key)
 
 	if err := replace.UpdateRefWithSchema(opts.Swagger(), key, v.Schema); err != nil {
 		return err

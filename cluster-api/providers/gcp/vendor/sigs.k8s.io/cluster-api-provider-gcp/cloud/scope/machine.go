@@ -45,9 +45,6 @@ import (
 const (
 	onHostMaintenanceTerminate = "TERMINATE"
 	onHostMaintenanceMigrate   = "MIGRATE"
-
-	// defaultServiceAccountEmail is the GCP alias for a VM's default service account.
-	defaultServiceAccountEmail = "default"
 )
 
 // MachineScopeParams defines the input parameters used to create a new MachineScope.
@@ -232,7 +229,7 @@ func (m *MachineScope) SetAddresses(addressList []corev1.NodeAddress) {
 // ANCHOR: MachineInstanceSpec
 
 // InstanceImageSpec returns compute instance image attched-disk spec.
-func (m *MachineScope) InstanceImageSpec(ctx context.Context) *compute.AttachedDisk {
+func (m *MachineScope) InstanceImageSpec() *compute.AttachedDisk {
 	version := m.Machine.Spec.Version
 	image := "capi-ubuntu-1804-k8s-" + strings.ReplaceAll(semver.MajorMinor(version), ".", "-")
 	sourceImage := path.Join("projects", m.ClusterGetter.Project(), "global", "images", "family", image)
@@ -253,7 +250,7 @@ func (m *MachineScope) InstanceImageSpec(ctx context.Context) *compute.AttachedD
 		InitializeParams: &compute.AttachedDiskInitializeParams{
 			DiskSizeGb:          m.GCPMachine.Spec.RootDeviceSize,
 			DiskType:            path.Join("zones", m.Zone(), "diskTypes", string(diskType)),
-			ResourceManagerTags: shared.ResourceTagConvert(ctx, m.GCPMachine.Spec.ResourceManagerTags),
+			ResourceManagerTags: shared.ResourceTagConvert(context.TODO(), m.GCPMachine.Spec.ResourceManagerTags),
 			SourceImage:         sourceImage,
 			Labels:              m.ClusterGetter.AdditionalLabels().AddLabels(m.GCPMachine.Spec.AdditionalLabels),
 		},
@@ -371,7 +368,7 @@ func InstanceNetworkInterfaceAliasIPRangesSpec(spec []infrav1.AliasIPRange) []*c
 // instanceServiceAccountsSpec returns service-account spec.
 func instanceServiceAccountsSpec(serviceAccount *infrav1.ServiceAccount) *compute.ServiceAccount {
 	out := &compute.ServiceAccount{
-		Email: defaultServiceAccountEmail,
+		Email: "default",
 		Scopes: []string{
 			compute.CloudPlatformScope,
 		},
@@ -415,7 +412,9 @@ func instanceGuestAcceleratorsSpec(guestAccelerators []infrav1.Accelerator) []*c
 }
 
 // InstanceSpec returns instance spec.
-func (m *MachineScope) InstanceSpec(ctx context.Context, log logr.Logger) *compute.Instance {
+func (m *MachineScope) InstanceSpec(log logr.Logger) *compute.Instance {
+	ctx := context.TODO()
+
 	instance := &compute.Instance{
 		Name:        m.Name(),
 		Zone:        m.Zone(),
@@ -428,7 +427,7 @@ func (m *MachineScope) InstanceSpec(ctx context.Context, log logr.Logger) *compu
 			),
 		},
 		Params: &compute.InstanceParams{
-			ResourceManagerTags: shared.ResourceTagConvert(ctx, m.ResourceManagerTags()),
+			ResourceManagerTags: shared.ResourceTagConvert(context.TODO(), m.ResourceManagerTags()),
 		},
 		Labels: infrav1.Build(infrav1.BuildParams{
 			ClusterName: m.ClusterGetter.Name(),
@@ -501,7 +500,7 @@ func (m *MachineScope) InstanceSpec(ctx context.Context, log logr.Logger) *compu
 		}
 	}
 
-	instance.Disks = append(instance.Disks, m.InstanceImageSpec(ctx))
+	instance.Disks = append(instance.Disks, m.InstanceImageSpec())
 	instance.Disks = append(instance.Disks, instanceAdditionalDiskSpec(ctx, m.GCPMachine.Spec.AdditionalDisks, m.GCPMachine.Spec.RootDiskEncryptionKey, m.Zone(), m.ResourceManagerTags())...)
 
 	instance.Metadata = InstanceAdditionalMetadataSpec(m.GCPMachine.Spec.AdditionalMetadata)
@@ -543,13 +542,13 @@ func GetBootstrapData(ctx context.Context, client client.Client, parent client.O
 }
 
 // PatchObject persists the cluster configuration and status.
-func (m *MachineScope) PatchObject(ctx context.Context) error {
-	return m.patchHelper.Patch(ctx, m.GCPMachine)
+func (m *MachineScope) PatchObject() error {
+	return m.patchHelper.Patch(context.TODO(), m.GCPMachine)
 }
 
 // Close closes the current scope persisting the cluster configuration and status.
-func (m *MachineScope) Close(ctx context.Context) error {
-	return m.PatchObject(ctx)
+func (m *MachineScope) Close() error {
+	return m.PatchObject()
 }
 
 // ResourceManagerTags merges ResourceManagerTags from the scope's GCPCluster and GCPMachine. If the same key is present in both,

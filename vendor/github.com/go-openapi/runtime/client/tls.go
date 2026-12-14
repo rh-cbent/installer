@@ -9,8 +9,12 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"time"
+
+	"github.com/go-openapi/runtime/security"
 )
 
 // TLSClientOptions to configure client authentication with mutual TLS.
@@ -24,9 +28,15 @@ type TLSClientOptions struct {
 	// is also required.
 	LoadedCertificate *x509.Certificate
 
-	// Key is the path to an unencrypted PEM-encoded private key for client
+	// Key is the path to a PEM-encoded private key for client
 	// authentication. This field is required if Certificate is set.
 	Key string
+
+	// KeyPassphrase decrypts the private key in the Key file. It is required
+	// if this key is encrypted, and ignored otherwise.
+	//
+	// See [security.X509KeyPair] for the supported encryptions.
+	KeyPassphrase []byte
 
 	// LoadedKey is the key for client authentication. This field is required if
 	// LoadedCertificate is set.
@@ -103,7 +113,7 @@ func TLSClientAuth(opts TLSClientOptions) (*tls.Config, error) {
 
 	// load client cert if specified
 	if opts.Certificate != "" {
-		cert, err := tls.LoadX509KeyPair(opts.Certificate, opts.Key)
+		cert, err := security.LoadX509KeyPair(opts.Certificate, opts.Key, opts.KeyPassphrase)
 		if err != nil {
 			return nil, fmt.Errorf("tls client cert: %w", err)
 		}
@@ -166,17 +176,53 @@ func TLSClientAuth(opts TLSClientOptions) (*tls.Config, error) {
 	return cfg, nil
 }
 
-// TLSTransport creates a [http.RoundTripper] for a client transport,suitable for mutual TLS auth.
+// Settings of [http.DefaultTransport], as documented by net/http.
+const (
+	defaultDialTimeout           = 30 * time.Second
+	defaultKeepAlive             = 30 * time.Second
+	defaultMaxIdleConns          = 100
+	defaultIdleConnTimeout       = 90 * time.Second
+	defaultTLSHandshakeTimeout   = 10 * time.Second
+	defaultExpectContinueTimeout = 1 * time.Second
+)
+
+// TLSTransport creates a [http.RoundTripper] for a client transport, suitable for mutual TLS auth.
+//
+// The returned [*http.Transport] uses the settings of [http.DefaultTransport]:
+// a 30s dial timeout and keep-alive, HTTP/2 when the server offers it,
+// at most 100 idle connections closed after 90s, a 10s TLS handshake timeout and a 1s "Expect: 100-continue" timeout.
+//
+// It reads its proxy from the environment:
+// HTTP_PROXY for http requests, HTTPS_PROXY for https requests, and NO_PROXY.
+// See [http.ProxyFromEnvironment].
+//
+// TLSTransport sets these values itself and ignores any change made to [http.DefaultTransport].
 func TLSTransport(opts TLSClientOptions) (http.RoundTripper, error) {
 	cfg, err := TLSClientAuth(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	return &http.Transport{TLSClientConfig: cfg}, nil
+	dialer := &net.Dialer{
+		Timeout:   defaultDialTimeout,
+		KeepAlive: defaultKeepAlive,
+	}
+
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          defaultMaxIdleConns,
+		IdleConnTimeout:       defaultIdleConnTimeout,
+		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
+		ExpectContinueTimeout: defaultExpectContinueTimeout,
+		TLSClientConfig:       cfg,
+	}, nil
 }
 
 // TLSClient creates a [http.Client] for mutual auth.
+//
+// Its transport comes from [TLSTransport], and reads its proxy from the environment.
 func TLSClient(opts TLSClientOptions) (*http.Client, error) {
 	transport, err := TLSTransport(opts)
 	if err != nil {

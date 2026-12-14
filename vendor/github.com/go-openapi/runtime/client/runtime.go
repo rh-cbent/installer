@@ -5,7 +5,9 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httputil"
@@ -79,6 +81,25 @@ type Runtime struct {
 	// is strict and falls through to the "*/*" wildcard if present.
 	// See [mediatype.AllowSuffix] for the semantics.
 	MatchSuffix bool
+
+	// TrustedRedirectHosts lists host names, without port, to which the
+	// credentials of an operation may follow a redirect, in addition to [Runtime.Host].
+	// A subdomain of a listed host is trusted too.
+	//
+	// By default, the client built by the runtime removes the credentials set by
+	// the auth writer (for example an API key set by [APIKeyAuth]), Authorization,
+	// Cookie and Referer when a redirect leaves the host of the request and its subdomains,
+	// or goes from https to http. A redirect from https to http always removes them,
+	// even to a trusted host.
+	//
+	// An [http.Client] supplied with [NewWithClient] or [runtime.ClientOperation.Client]
+	// follows the same policy when its CheckRedirect is nil. The supplied client is not modified.
+	//
+	// A supplied client with a CheckRedirect of its own keeps its policy, and TrustedRedirectHosts
+	// does not apply to it. To get the default policy of [http.Client] back, supply a CheckRedirect
+	// that only stops after 10 redirects: net/http still removes Authorization and Cookie
+	// on a redirect to another host before it calls CheckRedirect.
+	TrustedRedirectHosts []string
 
 	clientOnce *sync.Once
 	client     *http.Client
@@ -241,7 +262,7 @@ func (r *Runtime) SubmitContext(parentCtx context.Context, operation *runtime.Cl
 		defer trace.finish()
 	}
 
-	res, err := r.pickClient(operation).Do(req)
+	res, err := r.withRedirectPolicy(r.pickClient(operation)).Do(req)
 	if err != nil {
 		if trace != nil {
 			trace.onRoundTripError(err)
@@ -269,7 +290,23 @@ func (r *Runtime) SubmitContext(parentCtx context.Context, operation *runtime.Cl
 		return nil, err
 	}
 
-	return operation.Reader.ReadResponse(r.response(res), cons)
+	return operation.Reader.ReadResponse(r.response(res), annotateConsumer(cons, ct, res.StatusCode))
+}
+
+// annotateConsumer wraps cons so that a decoding error names the media type and the status of the response.
+//
+// It wraps only the errors of Consume: the errors returned by a [runtime.ClientResponseReader], such as the
+// typed responses of generated clients, are left as they are. It returns [io.EOF] unchanged, for callers that
+// compare it with ==.
+func annotateConsumer(cons runtime.Consumer, ct string, status int) runtime.Consumer {
+	return runtime.ConsumerFunc(func(reader io.Reader, data any) error {
+		err := cons.Consume(reader, data)
+		if err == nil || errors.Is(err, io.EOF) {
+			return err
+		}
+
+		return fmt.Errorf("consume %q response (status %d): %w", ct, status, err)
+	})
 }
 
 // SetDebug changes the debug flag.
@@ -345,11 +382,14 @@ func transportOrDefault(left, right http.RoundTripper) http.RoundTripper {
 
 // ensureClient lazily initializes r.client from r.Transport and r.Jar
 // on first use. Safe under concurrent calls via sync.Once.
+//
+// The client removes credentials on a redirect to another host: see [Runtime.TrustedRedirectHosts].
 func (r *Runtime) ensureClient() {
 	r.clientOnce.Do(func() {
 		r.client = &http.Client{
-			Transport: r.Transport,
-			Jar:       r.Jar,
+			Transport:     r.Transport,
+			Jar:           r.Jar,
+			CheckRedirect: r.redirectPolicy,
 		}
 	})
 }
@@ -461,11 +501,11 @@ func (r *Runtime) prepareRequest(operation *runtime.ClientOperation) (*request.R
 	}
 
 	if auth == nil && r.DefaultAuthentication != nil {
-		auth = runtime.ClientAuthInfoWriterFunc(func(req runtime.ClientRequest, reg strfmt.Registry) error {
+		auth = runtime.ClientAuthInfoWriterContextFunc(func(ctx context.Context, req runtime.ClientRequest, reg strfmt.Registry) error {
 			if req.GetHeaderParams().Get(runtime.HeaderAuthorization) != "" {
 				return nil
 			}
-			return r.DefaultAuthentication.AuthenticateRequest(req, reg)
+			return request.Authenticate(ctx, r.DefaultAuthentication, req, reg)
 		})
 	}
 

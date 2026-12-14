@@ -1,6 +1,7 @@
 package iso9660
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
@@ -9,11 +10,14 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/diskfs/go-diskfs/backend"
+	"github.com/diskfs/go-diskfs/util/timestamp"
 	"github.com/diskfs/go-diskfs/version"
 	"github.com/djherbis/times"
 )
@@ -28,12 +32,20 @@ const (
 type FinalizeOptions struct {
 	// RockRidge enable Rock Ridge extensions
 	RockRidge bool
+	// Joliet enable Joliet extensions (UCS-2 long filenames via Supplementary Volume Descriptor)
+	Joliet bool
 	// DeepDirectories allow directories deeper than 8
 	DeepDirectories bool
 	// ElTorito slice of el torito entry configs
 	ElTorito *ElTorito
 	// VolumeIdentifier custom volume name, defaults to "ISOIMAGE"
 	VolumeIdentifier string
+	// PublisherIdentifier custom publisher identifier written to the PVD
+	PublisherIdentifier string
+	// Normalize writes owner 0:0 and modes as xorrisofs -r does: read for
+	// all, no write, execute for all if any execute bit is set, no setuid,
+	// setgid or sticky bit. Directories get nlink 2, files 1.
+	Normalize bool
 }
 
 // finalizeFileInfo is a file info useful for finalization
@@ -91,7 +103,7 @@ type finalizeFileInfo struct {
 	// content in memory content of file. If this is anything other than nil, including a zero-length slice,
 	// then this content is used, rather than anything on disk.
 	content []byte
-	serial  uint64
+	serial  uint32
 }
 
 func finalizeFileInfoFromFile(p, fullPath string, fi fs.FileInfo) (*finalizeFileInfo, error) {
@@ -214,10 +226,9 @@ func (fi *finalizeFileInfo) toDirectoryEntry(fsm *FileSystem, isSelf, isParent b
 		// add appropriate PX, TF, SL, NM extensions
 		for _, e := range fsm.suspExtensions {
 			var (
-				ext []directoryEntrySystemUseExtension
 				err error
 			)
-			ext, err = e.GetFileExtensions(fi, isSelf, isParent)
+			ext, err := e.GetFileExtensions(fi, isSelf, isParent)
 			if err != nil {
 				return nil, fmt.Errorf("error getting extensions for %s at path %s: %v", e.ID(), fi.path, err)
 			}
@@ -335,6 +346,102 @@ func (fi *finalizeFileInfo) calculateDirectorySize(fsm *FileSystem) (dirEntrySiz
 	return dirEntrySize, continuationBlocksSize, nil
 }
 
+// jolietFilename returns the Joliet filename for a finalizeFileInfo entry.
+// Joliet entries omit the ";1" version suffix (matching xorriso behavior).
+func jolietFilename(fi *finalizeFileInfo) string {
+	return fi.name
+}
+
+// toJolietDirectoryEntry creates a Joliet directory entry from a finalizeFileInfo.
+// The entry uses the original (non-truncated) filename encoded as UCS-2.
+// File data locations are shared with the PVD tree.
+func (fi *finalizeFileInfo) toJolietDirectoryEntry(fsm *FileSystem, isSelf, isParent bool) *directoryEntry {
+	de := &directoryEntry{
+		extAttrSize:              0,
+		location:                 fi.location,
+		size:                     uint32(fi.Size()),
+		creation:                 fi.ModTime(),
+		isHidden:                 false,
+		isSubdirectory:           fi.IsDir(),
+		isAssociated:             false,
+		hasExtendedAttrs:         false,
+		hasOwnerGroupPermissions: false,
+		hasMoreEntries:           false,
+		isSelf:                   isSelf,
+		isParent:                 isParent,
+		joliet:                   true,
+		volumeSequence:           1,
+		filesystem:               fsm,
+		filename:                 jolietFilename(fi),
+	}
+	return de
+}
+
+// toJolietDirectory creates a Joliet Directory from a finalizeFileInfo directory.
+// jolietLocation is the block location for this Joliet directory extent.
+// parentJolietLocation is the block location of the parent's Joliet directory extent.
+func (fi *finalizeFileInfo) toJolietDirectory(fsm *FileSystem, jolietLocation, parentJolietLocation uint32) (*Directory, error) {
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("cannot convert a file entry to a directory")
+	}
+	self := fi.toJolietDirectoryEntry(fsm, true, false)
+	self.location = jolietLocation
+	self.size = 0 // filled in after calculating directory size
+
+	parentEntry := fi.parent
+	if fi.isRoot {
+		parentEntry = fi
+	}
+	parent := parentEntry.toJolietDirectoryEntry(fsm, false, true)
+	parent.location = parentJolietLocation
+
+	entries := []*directoryEntry{self, parent}
+	// Joliet identifiers use the original names, which can sort differently
+	// from the shortened ISO 9660 identifiers in fi.children. Compare the
+	// bytes that are written, since UCS-2 order differs from string order.
+	children := append([]*finalizeFileInfo(nil), fi.children...)
+	sort.Slice(children, func(i, j int) bool {
+		return bytes.Compare(ucs2StringToBytes(jolietFilename(children[i])), ucs2StringToBytes(jolietFilename(children[j]))) < 0
+	})
+	for _, child := range children {
+		de := child.toJolietDirectoryEntry(fsm, false, false)
+		entries = append(entries, de)
+	}
+	d := &Directory{
+		directoryEntry: *self,
+		entries:        entries,
+	}
+	return d, nil
+}
+
+// padToBlocks returns b followed by zeros up to a whole number of blocks.
+func padToBlocks(b []byte, blocksize int) []byte {
+	if rem := len(b) % blocksize; rem > 0 {
+		return append(b[:len(b):len(b)], make([]byte, blocksize-rem)...)
+	}
+	return b
+}
+
+// calculateJolietDirectorySize calculates the byte size of a Joliet directory extent.
+func calculateJolietDirectorySize(d *Directory, blocksize int) int {
+	size := 0
+	for _, de := range d.entries {
+		recSize := de.countBaseBytes()
+		// ensure even
+		if recSize%2 != 0 {
+			recSize++
+		}
+		// cannot cross block boundary
+		newSize := size + recSize
+		left := blocksize - size%blocksize
+		if left != 0 && newSize/blocksize > size/blocksize {
+			size += left
+		}
+		size += recSize
+	}
+	return size
+}
+
 // add depth to all children
 func (fi *finalizeFileInfo) addProperties(depth int) {
 	fi.depth = depth
@@ -352,7 +459,8 @@ func (fi *finalizeFileInfo) collapseAndSortChildren() (dirs, files []*finalizeFi
 	for _, e := range fi.children {
 		if e.IsDir() {
 			tmpDirs = append(tmpDirs, e)
-		} else {
+		} else if e.mode&os.ModeSymlink == 0 {
+			// symlinks have no data extent — skip them
 			tmpFiles = append(tmpFiles, e)
 		}
 	}
@@ -492,6 +600,32 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	if err != nil {
 		return fmt.Errorf("error walking tree: %v", err)
 	}
+	if os.Getenv("SOURCE_DATE_EPOCH") != "" {
+		t := timestamp.GetTime()
+		for _, e := range fileList {
+			e.modTime, e.accessTime, e.changeTime = t, t, t
+		}
+		for _, e := range dirList {
+			e.modTime, e.accessTime, e.changeTime = t, t, t
+		}
+	}
+	if options.Normalize {
+		all := append([]*finalizeFileInfo{}, fileList...)
+		for _, d := range dirList {
+			all = append(all, d)
+		}
+		for _, e := range all {
+			e.uid, e.gid, e.nlink = 0, 0, 1
+			if e.isDir {
+				e.nlink = 2
+			}
+			perm := os.FileMode(0o444)
+			if e.mode&0o111 != 0 {
+				perm |= 0o111
+			}
+			e.mode = e.mode&^(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) | perm
+		}
+	}
 
 	// starting point
 	root := dirList["."]
@@ -536,9 +670,13 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	dirs = append(dirs, subdirs...)
 
 	// calculate the sizes and locations of the directories from the flat list and assign blocks
+	// sector layout starting at 16: PVD, terminator, [boot VD], [Joliet SVD], root dir...
+	// each optional volume descriptor takes one sector, pushing root forward
 	rootLocation := uint32(dataStartSector + 2)
-	// if el torito was enabled, use one sector for boot volume entry
 	if options.ElTorito != nil {
+		rootLocation++
+	}
+	if options.Joliet {
 		rootLocation++
 	}
 	location := rootLocation
@@ -549,7 +687,10 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	)
 
 	if options.ElTorito != nil {
-		bootcat = options.ElTorito.generateCatalog()
+		bootcat, err = options.ElTorito.generateCatalog()
+		if err != nil {
+			return fmt.Errorf("error generating El Torito boot catalog: %v", err)
+		}
 		// figure out where to save it on disk
 		catname := options.ElTorito.BootCatalog
 		switch {
@@ -561,7 +702,7 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 		shortname, extension := calculateShortnameExtension(path.Base(catname))
 		// break down the catalog basename from the parent dir
 		catSize := int64(len(bootcat))
-		now := time.Now()
+		now := timestamp.GetTime()
 		catEntry = &finalizeFileInfo{
 			content:    bootcat,
 			size:       catSize,
@@ -574,23 +715,58 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 			accessTime: now,
 			changeTime: now,
 		}
-		// make it the first file
-		files = append([]*finalizeFileInfo{catEntry}, files...)
-
-		// if we were not told to hide the catalog, add it to its parent
-		if !options.ElTorito.HideBootCatalog {
-			var parent *finalizeFileInfo
-			parent, err = root.findEntry(path.Dir(catname))
-			if err != nil {
-				return fmt.Errorf("error finding parent for boot catalog %s: %v", catname, err)
+		parent, err := root.findEntry(path.Dir(catname))
+		if err != nil {
+			return fmt.Errorf("error finding parent for boot catalog %s: %v", catname, err)
+		}
+		if parent == nil && !options.ElTorito.HideBootCatalog {
+			return fmt.Errorf("unable to find parent directory for boot catalog %s", catname)
+		}
+		var existing *finalizeFileInfo
+		if parent != nil {
+			for _, child := range parent.children {
+				if child.name == catEntry.name {
+					existing = child
+					break
+				}
 			}
-			parent.addChild(catEntry)
+		}
+		// trueChild marks the placeholder of a relocated directory
+		if existing != nil && (existing.IsDir() || existing.trueChild != nil || existing.mode&os.ModeSymlink != 0) {
+			if !options.ElTorito.HideBootCatalog {
+				return fmt.Errorf("boot catalog %s collides with a directory or symlink", catname)
+			}
+			// a hidden catalog has no directory record, so nothing collides
+			existing = nil
+		}
+		if existing != nil {
+			if options.ElTorito.HideBootCatalog {
+				parent.children = slices.DeleteFunc(parent.children, func(child *finalizeFileInfo) bool { return child == existing })
+				files = slices.DeleteFunc(files, func(file *finalizeFileInfo) bool { return file == existing })
+			} else {
+				catEntry = existing
+			}
+		}
+		catEntry.content = bootcat
+		catEntry.size = catSize
+		catEntry.blocks = calculateBlocks(catSize, fsm.blocksize)
+		if existing == nil || options.ElTorito.HideBootCatalog {
+			files = append([]*finalizeFileInfo{catEntry}, files...)
+			if !options.ElTorito.HideBootCatalog {
+				if err := giveUniqueIdentifier(catEntry, parent.children); err != nil {
+					return fmt.Errorf("unable to name boot catalog %s: %w", catname, err)
+				}
+				parent.addChild(catEntry)
+			}
 		}
 		for _, e := range options.ElTorito.Entries {
 			var parent, child *finalizeFileInfo
 			parent, err = root.findEntry(path.Dir(e.BootFile))
 			if err != nil {
 				return fmt.Errorf("error finding parent for boot image file %s: %v", e.BootFile, err)
+			}
+			if parent == nil {
+				return fmt.Errorf("unable to find parent directory for boot image file %s", e.BootFile)
 			}
 			// did we ask to hide any image files?
 			if e.HideBootFile {
@@ -604,10 +780,20 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 			if child == nil {
 				return fmt.Errorf("unable to find image child %s: %v", e.BootFile, err)
 			}
+			if child == catEntry {
+				return fmt.Errorf("boot image file %s is also the boot catalog", e.BootFile)
+			}
 			// save the child so we can add location late
 			e.size = uint32(child.size)
 			child.elToritoEntry = e
 		}
+	}
+	// Directory records must be ordered by their ISO 9660 file identifiers.
+	// Do this before calculating directory sizes, since record order affects padding.
+	for _, dir := range dirs {
+		sort.Slice(dir.children, func(i, j int) bool {
+			return lessISOIdentifier(dir.children[i], dir.children[j])
+		})
 	}
 
 	var size, ceBlocks int
@@ -648,6 +834,7 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	if options.VolumeIdentifier != "" {
 		volIdentifier = options.VolumeIdentifier
 	}
+	publisherIdentifier := options.PublisherIdentifier
 
 	for _, e := range files {
 		e.location = location
@@ -659,8 +846,103 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 
 	// now that we have all of the files with their locations, we can rebuild the boot catalog using the correct data
 	if catEntry != nil {
-		bootcat = options.ElTorito.generateCatalog()
+		bootcat, err = options.ElTorito.generateCatalog()
+		if err != nil {
+			return fmt.Errorf("error generating El Torito boot catalog: %v", err)
+		}
 		catEntry.content = bootcat
+	}
+
+	// build Joliet directory tree if enabled
+	// these vars are declared here because they're used across multiple Joliet blocks below
+	// (directory writing, path table writing, and SVD construction)
+	var (
+		jolietDirs            []*Directory
+		jolietPathTableLBytes []byte
+		jolietPathTableMBytes []byte
+		jolietPathTableSize   int
+		jolietPathTableLLoc   uint32
+		jolietPathTableMLoc   uint32
+		jolietRootLocation    uint32
+	)
+	if options.Joliet {
+		jolietRootLocation = location
+		// build Joliet directories for each PVD directory, sharing file locations
+		jolietLocations := make([]uint32, len(dirs))
+		jolietDirs = make([]*Directory, len(dirs))
+
+		// first pass: assign locations and build directory objects
+		for i, dir := range dirs {
+			parentJolietLoc := jolietRootLocation
+			if !dir.isRoot {
+				// find parent's Joliet location
+				for j, d := range dirs {
+					if d == dir.parent {
+						parentJolietLoc = jolietLocations[j]
+						break
+					}
+				}
+			}
+			jolietLocations[i] = location
+			jd, err := dir.toJolietDirectory(fsm, location, parentJolietLoc)
+			if err != nil {
+				return fmt.Errorf("unable to build Joliet directory for %s: %v", dir.path, err)
+			}
+			dirSize := calculateJolietDirectorySize(jd, blocksize)
+			blocks := calculateBlocks(int64(dirSize), int64(blocksize))
+			jd.size = uint32(dirSize)
+			jd.entries[0].size = uint32(dirSize) // self entry
+			jolietDirs[i] = jd
+			location += blocks
+		}
+
+		// second pass: update parent entry sizes (parent entry points to parent dir)
+		for i, jd := range jolietDirs {
+			if i == 0 {
+				// root's parent is itself
+				jd.entries[1].size = jd.entries[0].size
+			} else {
+				// find parent directory and set its size on the parent entry
+				for j, d := range dirs {
+					if d == dirs[i].parent {
+						jd.entries[1].size = jolietDirs[j].entries[0].size
+						break
+					}
+				}
+			}
+		}
+
+		// third pass: entries of subdirectories got the location and size of the
+		// ISO 9660 directory, so point them to the Joliet directory instead
+		jolietIndex := make(map[*finalizeFileInfo]int, len(dirs))
+		for i, d := range dirs {
+			jolietIndex[d] = i
+		}
+		for i, jd := range jolietDirs {
+			for _, child := range dirs[i].children {
+				j, ok := jolietIndex[child]
+				if !ok {
+					continue
+				}
+				for _, de := range jd.entries[2:] {
+					if de.isSubdirectory && de.filename == jolietFilename(child) {
+						de.location = jolietLocations[j]
+						de.size = jolietDirs[j].entries[0].size
+					}
+				}
+			}
+		}
+
+		// create Joliet path table
+		jolietPT := createJolietPathTable(dirs, jolietLocations)
+		jolietPathTableLBytes = jolietPT.toJolietLBytes()
+		jolietPathTableMBytes = jolietPT.toJolietMBytes()
+		jolietPathTableSize = len(jolietPathTableLBytes)
+		jolietPTBlocks := calculateBlocks(int64(jolietPathTableSize), int64(blocksize))
+		jolietPathTableLLoc = location
+		location += jolietPTBlocks
+		jolietPathTableMLoc = location
+		location += jolietPTBlocks
 	}
 
 	// now we can write each one out - dirs first then files
@@ -690,11 +972,36 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 		}
 	}
 
-	// now write out the path tables, L & M
+	// write Joliet directories
+	if options.Joliet {
+		for _, jd := range jolietDirs {
+			// Joliet entries have no SUSP, so no CE blocks
+			p, err := jd.entriesToBytes(nil)
+			if err != nil {
+				return fmt.Errorf("could not convert Joliet directory to bytes: %v", err)
+			}
+			jolietWriteAt := int64(jd.location) * int64(blocksize)
+			for _, e := range p {
+				_, _ = f.WriteAt(e, jolietWriteAt)
+				jolietWriteAt += int64(len(e))
+			}
+		}
+	}
+
+	// now write out the path tables, L & M, padded to whole blocks, as a path table
+	// can be the last extent of the image
 	writeAt := int64(pathTableLLocation) * int64(blocksize)
-	_, _ = f.WriteAt(pathTableLBytes, writeAt)
+	_, _ = f.WriteAt(padToBlocks(pathTableLBytes, blocksize), writeAt)
 	writeAt = int64(pathTableMLocation) * int64(blocksize)
-	_, _ = f.WriteAt(pathTableMBytes, writeAt)
+	_, _ = f.WriteAt(padToBlocks(pathTableMBytes, blocksize), writeAt)
+
+	// write Joliet path tables
+	if options.Joliet {
+		writeAt = int64(jolietPathTableLLoc) * int64(blocksize)
+		_, _ = f.WriteAt(padToBlocks(jolietPathTableLBytes, blocksize), writeAt)
+		writeAt = int64(jolietPathTableMLoc) * int64(blocksize)
+		_, _ = f.WriteAt(padToBlocks(jolietPathTableMBytes, blocksize), writeAt)
+	}
 
 	var closeFiles []*os.File
 	defer func() {
@@ -763,10 +1070,10 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 				return fmt.Errorf("failed to write content of %s to disk: %v", e.path, err)
 			}
 		}
-		// fill in
-		left := blocksize - (copied % blocksize)
-		if left > 0 {
-			b2 := make([]byte, left)
+		// fill in the rest of the last block; a file that fills it has nothing to
+		// fill, and writing a whole block would overwrite the next extent
+		if rem := copied % blocksize; rem > 0 {
+			b2 := make([]byte, blocksize-rem)
 			_, _ = f.WriteAt(b2, writeAt+int64(copied))
 		}
 	}
@@ -774,7 +1081,7 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	totalSize := location
 	location = dataStartSector
 	// create and write the primary volume descriptor, supplementary and boot, and volume descriptor set terminator
-	now := time.Now()
+	now := timestamp.GetTime()
 	rootDE, err := root.toDirectoryEntry(fsm, true, false)
 	if err != nil {
 		return fmt.Errorf("could not convert root entry for primary volume descriptor to dirEntry: %v", err)
@@ -793,7 +1100,7 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 		pathTableMLocation:         pathTableMLocation,
 		pathTableMOptionalLocation: 0,
 		volumeSetIdentifier:        "",
-		publisherIdentifier:        "",
+		publisherIdentifier:        publisherIdentifier,
 		preparerIdentifier:         version.AppName,
 		applicationIdentifier:      "",
 		copyrightFile:              "", // 37 bytes
@@ -808,6 +1115,47 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	b = pvd.toBytes()
 	_, _ = f.WriteAt(b, int64(location)*int64(blocksize))
 	location++
+
+	// write Joliet supplementary volume descriptor
+	if options.Joliet {
+		jolietRootDE := root.toJolietDirectoryEntry(fsm, true, false)
+		jolietRootDE.location = jolietRootLocation
+		jolietRootDE.size = jolietDirs[0].entries[0].size
+
+		escapeSequences := make([]byte, 32)
+		copy(escapeSequences, []byte{0x25, 0x2F, 0x45}) // UCS-2 Level 3
+
+		svd := &supplementaryVolumeDescriptor{
+			volumeFlags:                0,
+			systemIdentifier:           "",
+			volumeIdentifier:           volIdentifier,
+			volumeSize:                 uint64(totalSize) * uint64(fsm.blocksize),
+			escapeSequences:            escapeSequences,
+			setSize:                    1,
+			sequenceNumber:             1,
+			blocksize:                  uint16(fsm.blocksize),
+			pathTableSize:              uint32(jolietPathTableSize),
+			pathTableLLocation:         jolietPathTableLLoc,
+			pathTableLOptionalLocation: 0,
+			pathTableMLocation:         jolietPathTableMLoc,
+			pathTableMOptionalLocation: 0,
+			volumeSetIdentifier:        "",
+			publisherIdentifier:        publisherIdentifier,
+			preparerIdentifier:         version.AppName,
+			applicationIdentifier:      "",
+			copyrightFile:              "",
+			abstractFile:               "",
+			bibliographicFile:          "",
+			creation:                   now,
+			modification:               now,
+			expiration:                 now,
+			effective:                  now,
+			rootDirectoryEntry:         jolietRootDE,
+		}
+		b = svd.toBytes()
+		_, _ = f.WriteAt(b, int64(location)*int64(blocksize))
+		location++
+	}
 
 	// do we have a boot sector?
 	if options.ElTorito != nil {
@@ -827,26 +1175,42 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 	return nil
 }
 
+// copyBufferSize is large enough that copying file data is not dominated by syscalls.
+const copyBufferSize = 256 * 1024
+
+// copyBuffers reuses copy buffers across files, so that images with many small files
+// don't allocate a buffer per file.
+var copyBuffers = sync.Pool{New: func() any {
+	buf := make([]byte, copyBufferSize)
+	return &buf
+}}
+
 // copyFileData copy data from file `from` at offset `fromOffset` to file `to` at offset `toOffset`.
 // Copies `size` bytes. If `size` is 0, copies as many bytes as it can.
 func copyFileData(from backend.File, to backend.WritableFile, fromOffset, toOffset int64, size int) (int, error) {
-	buf := make([]byte, 2048)
+	bufp, ok := copyBuffers.Get().(*[]byte)
+	if !ok {
+		buf := make([]byte, copyBufferSize)
+		bufp = &buf
+	}
+	defer copyBuffers.Put(bufp)
+	buf := *bufp
 	copied := 0
 	for {
-		n, err := from.ReadAt(buf, fromOffset+int64(copied))
+		chunk := buf
+		if size > 0 && size-copied < len(chunk) {
+			chunk = chunk[:size-copied]
+		}
+		n, err := from.ReadAt(chunk, fromOffset+int64(copied))
 		if err != nil && err != io.EOF {
 			return copied, err
-		}
-
-		if size > 0 && n > (size-copied) {
-			n = size - copied
 		}
 
 		if n == 0 {
 			break
 		}
 
-		if _, err := to.WriteAt(buf[:n], toOffset+int64(copied)); err != nil {
+		if _, err := to.WriteAt(chunk[:n], toOffset+int64(copied)); err != nil {
 			return copied, err
 		}
 		copied += n
@@ -890,7 +1254,7 @@ func createPathTable(fi []*finalizeFileInfo) *pathTable {
 	})
 	indexMap := make(map[*finalizeFileInfo]int)
 	// now that it is sorted, create the ordered path table entries
-	entries := make([]*pathTableEntry, 0)
+	entries := make([]*pathTableEntry, 0, len(fis))
 	for i, e := range fis {
 		name := e.Name()
 		nameSize := len(name)
@@ -920,13 +1284,68 @@ func createPathTable(fi []*finalizeFileInfo) *pathTable {
 	}
 }
 
+// createJolietPathTable creates a Joliet path table using original (non-truncated) directory names
+// and Joliet-specific block locations.
+func createJolietPathTable(dirs []*finalizeFileInfo, jolietLocations []uint32) *pathTable {
+	// copy and sort like the PVD path table
+	fis := make([]*finalizeFileInfo, len(dirs))
+	copy(fis, dirs)
+
+	// build a mapping from original dirs to their Joliet locations
+	locMap := make(map[*finalizeFileInfo]uint32)
+	for i, d := range dirs {
+		locMap[d] = jolietLocations[i]
+	}
+
+	sort.Slice(fis, func(i, j int) bool {
+		return sortFinalizeFileInfoPathTable(fis[i], fis[j])
+	})
+	indexMap := make(map[*finalizeFileInfo]int)
+	entries := make([]*pathTableEntry, 0, len(fis))
+	for i, e := range fis {
+		// Per ECMA-119 (6th ed.) Annex C.4.6 a) the root directory identifier
+		// in the path table is a single (00) byte even for the Joliet SVD.
+		// Other entries keep their original (UCS-2-encoded-on-disk) name so
+		// that lookups like readDirectoryJoliet("SubDir") can match.
+		var name string
+		if e.isRoot {
+			name = "\x00"
+		} else {
+			name = e.name
+		}
+		nameSize := len(name)
+		size := 8 + uint16(nameSize)
+		if nameSize%2 != 0 {
+			size++
+		}
+		ownIndex := i + 1
+		indexMap[e] = ownIndex
+		parentIndex := ownIndex
+		if ip, ok := indexMap[e.parent]; ok {
+			parentIndex = ip
+		}
+		pte := &pathTableEntry{
+			nameSize:      uint8(nameSize),
+			size:          size,
+			extAttrLength: 0,
+			location:      locMap[e],
+			parentIndex:   uint16(parentIndex),
+			dirname:       name,
+		}
+		entries = append(entries, pte)
+	}
+	return &pathTable{
+		records: entries,
+	}
+}
+
 func walkTree(workspace string) ([]*finalizeFileInfo, map[string]*finalizeFileInfo, error) {
 	var (
 		dirList         = make(map[string]*finalizeFileInfo)
 		fileList        = make([]*finalizeFileInfo, 0)
 		collisionGroups = make(map[string]*collisionGroup)
 		entry           *finalizeFileInfo
-		serial          uint64
+		serial          uint32
 	)
 	err := filepath.WalkDir(workspace, func(actualPath string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -963,12 +1382,14 @@ func walkTree(workspace string) ([]*finalizeFileInfo, map[string]*finalizeFileIn
 				dirList[parentDir] = parentDirInfo
 			}
 		} else {
-			// calculate blocks
-			entry.size = fi.Size()
 			entry.extension = extension
 			parentDirInfo.children = append(parentDirInfo.children, entry)
 			dirList[parentDir] = parentDirInfo
-			fileList = append(fileList, entry)
+			// symlinks have no data extent — target is in Rock Ridge SL entries
+			if fi.Mode()&os.ModeSymlink == 0 {
+				entry.size = fi.Size()
+				fileList = append(fileList, entry)
+			}
 		}
 
 		// Add to collision groups (for both files and directories)
@@ -1082,6 +1503,52 @@ func resolveCollisionGroup(group *collisionGroup) error {
 		name += "." + group.extension
 	}
 	return fmt.Errorf("too many filename collisions for: %s", name)
+}
+
+// lessISOIdentifier follows ECMA-119's directory order: file name first,
+// then extension. Comparing the whole identifier puts A.1;1 before A.;1.
+func lessISOIdentifier(a, b *finalizeFileInfo) bool {
+	if a.shortname != b.shortname {
+		return a.shortname < b.shortname
+	}
+	if a.extension != b.extension {
+		return a.extension < b.extension
+	}
+	// The name and the extension can be equal for two different identifiers:
+	// a directory FOO and a file FOO.;1, which has no extension.
+	// walkTree prevents this pair in a source directory. But Rock Ridge
+	// relocation moves a deep directory into the root and does no such check.
+	// ECMA-119 does not give an order for this pair. The directory goes
+	// first, as xorriso and genisoimage write it.
+	return a.Name() < b.Name()
+}
+
+// giveUniqueIdentifier keeps an unrelated source file intact when the
+// generated catalog's ISO 9660 identifier would otherwise collide with it.
+func giveUniqueIdentifier(entry *finalizeFileInfo, siblings []*finalizeFileInfo) error {
+	used := make(map[string]bool, len(siblings))
+	for _, sibling := range siblings {
+		used[sibling.Name()] = true
+	}
+	if !used[entry.Name()] {
+		return nil
+	}
+	base := entry.shortname
+	limit := 1
+	for digits := 1; digits < 8; digits++ {
+		limit *= 10
+		prefix := base
+		if len(prefix) > 8-digits {
+			prefix = prefix[:8-digits]
+		}
+		for n := 0; n < limit; n++ {
+			entry.shortname = fmt.Sprintf("%s%0*d", prefix, digits, n)
+			if !used[entry.Name()] {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("too many ISO 9660 identifier collisions for %s", entry.name)
 }
 
 func calculateBlocks(size, blocksize int64) uint32 {

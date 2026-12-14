@@ -208,6 +208,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (retRes ct
 		return doReconcile(ctx, reconcileDelete, s)
 	}
 
+	r.reconcileCluster(ctx, s)
+
 	// Handle normal reconciliation loop.
 	if cluster.Spec.Topology.IsDefined() {
 		if !cluster.Spec.ControlPlaneRef.IsDefined() || !cluster.Spec.InfrastructureRef.IsDefined() {
@@ -324,6 +326,15 @@ type scope struct {
 
 	// deletingMessage is the message that should be used when setting the Deleting condition.
 	deletingMessage string
+}
+
+func (r *Reconciler) reconcileCluster(_ context.Context, s *scope) {
+	cluster := s.cluster
+
+	if cluster.Labels == nil {
+		cluster.Labels = make(map[string]string)
+	}
+	cluster.Labels[clusterv1.ClusterNameLabel] = cluster.Name
 }
 
 // reconcileDelete handles cluster deletion.

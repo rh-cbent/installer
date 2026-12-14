@@ -2,12 +2,16 @@ version: "2"
 linters:
   default: all
   disable:
+    - goconst
     - depguard
     - funlen
     - gochecknoglobals
     - gochecknoinits
     - godox
+    - gomodguard
+    - gomodguard_v2
     - exhaustruct
+    - exhaustruct_v5
     - ireturn
     - nlreturn
     - nestif

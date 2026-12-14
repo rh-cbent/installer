@@ -6,9 +6,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"math"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -18,10 +18,12 @@ var (
 
 	errWeeksNotWithYearsOrMonth = errors.New("weeks are not allowed with years or months")
 
+	errWeeksNotAlone = errors.New("weeks are not allowed with other duration components")
+
 	errMonthsInDurationUseOverload = errors.New("months are not allowed with the ToDuration method, use the overload instead")
 
-	full = regexp.MustCompile(`P((?P<year>\d+)Y)?((?P<month>\d+)M)?((?P<day>\d+)D)?(T((?P<hour>\d+)H)?((?P<minute>\d+)M)?((?P<second>\d+(?:\.\d+))S)?)?`)
-	week = regexp.MustCompile(`P((?P<week>\d+)W)`)
+	full = regexp.MustCompile(`^P((?P<year>\d+)Y)?((?P<month>\d+)M)?((?P<day>\d+)D)?(T((?P<hour>\d+)H)?((?P<minute>\d+)M)?((?P<second>\d+(?:\.\d+)?)S)?)?$`)
+	week = regexp.MustCompile(`^P((?P<week>\d+)W)$`)
 )
 
 type duration struct {
@@ -52,14 +54,16 @@ func durationFromString(dur string) (*duration, error) {
 	}
 
 	d := &duration{}
+	hasField := false
 
 	for i, name := range re.SubexpNames() {
 		part := match[i]
 		if i == 0 || name == "" || part == "" {
 			continue
 		}
+		hasField = true
 
-		val, err := strconv.ParseFloat(part, 10)
+		val, err := strconv.ParseFloat(part, 64)
 		if err != nil {
 			return nil, err
 		}
@@ -79,15 +83,41 @@ func durationFromString(dur string) (*duration, error) {
 			c := time.Duration(val) * time.Minute
 			d.Minutes = int(c.Minutes())
 		case "second":
-			s, milli := math.Modf(val)
-			d.Seconds = int(s)
-			d.MilliSeconds = int(milli * 1000)
+			seconds, milliSeconds, err := parseSeconds(part)
+			if err != nil {
+				return nil, err
+			}
+			d.Seconds = seconds
+			d.MilliSeconds = milliSeconds
 		default:
 			return nil, fmt.Errorf("unknown field %s", name)
 		}
 	}
 
+	if !hasField {
+		return nil, errBadFormat
+	}
+
 	return d, nil
+}
+
+// parseSeconds splits a seconds component such as "1.001" into whole seconds and milliseconds.
+// The fraction is read from its digits rather than through floating point, which would turn
+// 1.001 into 1.000999... and drop a millisecond. Digits beyond milliseconds are truncated.
+func parseSeconds(part string) (int, int, error) {
+	whole, fraction, _ := strings.Cut(part, ".")
+	seconds, err := strconv.Atoi(whole)
+	if err != nil {
+		return 0, 0, err
+	}
+	if fraction == "" {
+		return seconds, 0, nil
+	}
+	milliSeconds, err := strconv.Atoi((fraction + "00")[:3])
+	if err != nil {
+		return 0, 0, err
+	}
+	return seconds, milliSeconds, nil
 }
 
 // String prints out the value passed in.
@@ -121,18 +151,27 @@ func (d *duration) string() string {
 		if d.Minutes > 0 {
 			s.WriteString(fmt.Sprintf("%dM", d.Minutes))
 		}
-		if d.Seconds > 0 {
+		if d.MilliSeconds > 0 {
+			msStr := strings.TrimRight(fmt.Sprintf("%03d", d.MilliSeconds), "0")
+			s.WriteString(fmt.Sprintf("%d.%sS", d.Seconds, msStr))
+		} else if d.Seconds > 0 {
 			s.WriteString(fmt.Sprintf("%dS", d.Seconds))
 		}
+	}
+
+	if s.Len() == 1 {
+		return "PT0S"
 	}
 
 	return s.String()
 }
 
 // Normalize makes sure that all fields are represented as the smallest meaningful value possible by dividing them out by the conversion factor to the larger unit.
-// e.g. if you have a duration of 10 day, 25 hour, and 61 minute, it will be normalized to 1 week 5 days, 2 hours, and 1 minute.
+// e.g. if you have a duration of 14 days, 25 hours, and 61 minutes, it will be normalized to 2 weeks, 2 hours, and 1 minute.
 // this function does not normalize days to months, weeks to months or weeks to years as they do not always convert with the same value.
-// it also won't normalize days to weeks if months or years are present, and will return an error if the value is invalid
+// it also won't normalize days to weeks if months or years are present, or if days are not an exact multiple of 7,
+// since ISO 8601 requires the week designator to be used alone (no other date or time components).
+// it will return an error if the value is invalid.
 func (d *duration) normalize() error {
 	msToS := 1000
 	StoM := 60
@@ -156,17 +195,21 @@ func (d *duration) normalize() error {
 		d.Days += d.Hours / HtoD
 		d.Hours %= HtoD
 	}
-	if d.Days >= DtoW && d.Months == 0 && d.Years == 0 {
+	if d.Days >= DtoW && d.Days%DtoW == 0 && d.Months == 0 && d.Years == 0 && !d.hasTimePart() {
 		d.Weeks += d.Days / DtoW
-		d.Days %= DtoW
+		d.Days = 0
 	}
-	if d.Months > MtoY {
+	if d.Months >= MtoY {
 		d.Years += d.Months / MtoY
 		d.Months %= MtoY
 	}
 
 	if d.Weeks != 0 && (d.Years != 0 || d.Months != 0) {
 		return errWeeksNotWithYearsOrMonth
+	}
+
+	if d.Weeks != 0 && (d.Days != 0 || d.Hours != 0 || d.Minutes != 0 || d.Seconds != 0 || d.MilliSeconds != 0) {
+		return errWeeksNotAlone
 	}
 
 	return nil
@@ -176,7 +219,7 @@ func (d *duration) normalize() error {
 }
 
 func (d *duration) hasTimePart() bool {
-	return d.Hours != 0 || d.Minutes != 0 || d.Seconds != 0
+	return d.Hours != 0 || d.Minutes != 0 || d.Seconds != 0 || d.MilliSeconds != 0
 }
 
 func (d *duration) toDuration() (time.Duration, error) {
@@ -205,6 +248,7 @@ func (d *duration) toDurationWithMonths(daysInAMonth int) (time.Duration, error)
 	tot += time.Hour * time.Duration(d.Hours)
 	tot += time.Minute * time.Duration(d.Minutes)
 	tot += time.Second * time.Duration(d.Seconds)
+	tot += time.Millisecond * time.Duration(d.MilliSeconds)
 
 	return tot, nil
 }
